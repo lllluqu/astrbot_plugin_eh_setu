@@ -1,0 +1,185 @@
+{
+  "site": {
+    "description": "站点",
+    "type": "string",
+    "default": "e-hentai",
+    "options": ["e-hentai", "exhentai"],
+    "labels": ["表站 e-hentai（无需 Cookie，实测最稳）", "里站 exhentai（必须填 Cookie）"],
+    "obvious_hint": true,
+    "hint": "实测：里站 tag 总数与表站相同（m:\"males only$\" 约 11.6 万本），但里站样本中约 12% 在表站已删。要全量就用里站 + Cookie。"
+  },
+  "cookie": {
+    "description": "Cookie",
+    "type": "text",
+    "default": "",
+    "secret": true,
+    "obvious_hint": true,
+    "hint": "从浏览器 F12 -> Network 里任意 e-hentai 请求的 Cookie 头整串复制过来即可（会自动只保留 ipb_member_id / ipb_pass_hash / ipb_session_id / igneous / sk 等，忽略与浏览器指纹绑定的 cf_clearance）。site=exhentai 或 image_mode=original 时必须填。igneous 缺失时插件会自动从响应里补。"
+  },
+  "proxy_url": {
+    "description": "代理地址",
+    "type": "string",
+    "default": "http://127.0.0.1:7890",
+    "obvious_hint": true,
+    "placeholder": "socks5h://127.0.0.1:7890",
+    "hint": "支持 http://、socks5://、socks5h://、socks4://；socks5h/socks4a 让代理端解析 DNS（本机 DNS 被污染时必须用它，否则 socks5:// 会连不上）。Docker 里用 http://172.17.0.1:7890 或 http://host.docker.internal:7890。留空 = 直连。"
+  },
+  "base_tags": {
+    "description": "基础 tag 搜索串",
+    "type": "list",
+    "default": ["m:\"males only$\""],
+    "items": { "type": "string" },
+    "obvious_hint": true,
+    "hint": "直接按 E站 搜索语法写，可多个：m:\"males only$\" 表示精确匹配 male:males only。加语言用 language:chinese，排除用 -furry。分类不要用 category:xxx（实测搜不到东西），请用下面的「分类过滤」。"
+  },
+  "categories": {
+    "description": "分类过滤",
+    "type": "list",
+    "default": ["doujinshi", "manga", "artistcg", "gamecg", "image_set", "cosplay", "asian_porn", "non_h", "western", "misc"],
+    "obvious_hint": true,
+    "hint": "只从这些分类里随机取图：从这个列表里删掉哪个分类，就不取该分类的图。留空或写全 10 个都等于「不过滤」。也支持中文名/带空格连字符的写法（同人志、Non-H、Image Set、Artist CG 都行）。实现上双重保险：既给 E站 传 &f_cats=<排除掩码>（实测 1021=只留 Doujinshi、511=只留 Western），又在本地按搜索结果行的 ctN 分类标记再校验一次。",
+    "items": {
+      "type": "string",
+      "options": ["doujinshi", "manga", "artistcg", "gamecg", "image_set", "cosplay", "asian_porn", "non_h", "western", "misc"],
+      "labels": [
+        "同人志 Doujinshi",
+        "漫画 Manga",
+        "画集 Artist CG",
+        "游戏 CG Game CG",
+        "图集 Image Set",
+        "Cosplay",
+        "亚洲色情 Asian Porn",
+        "非 H Non-H",
+        "欧美 Western",
+        "杂项 Misc"
+      ]
+    }
+  },
+  "extra_tags": {
+    "description": "追加 tag",
+    "type": "list",
+    "default": [],
+    "items": { "type": "string" },
+    "hint": "固定追加在搜索串后面，例如想要汉化本填 [\"language:chinese\"]。"
+  },
+  "keywords": {
+    "description": "触发关键词",
+    "type": "list",
+    "default": ["色图", "涩图", "涩涩"],
+    "items": { "type": "string" },
+    "hint": "消息里包含任意一个就触发（不要求整句匹配）。"
+  },
+  "enable_group": { "description": "允许群聊", "type": "bool", "default": true },
+  "group_need_at": {
+    "description": "群聊需要 @机器人",
+    "type": "bool",
+    "default": true,
+    "hint": "true = 群里必须 @机器人（或用唤醒前缀 / 引用机器人消息）才发图，避免误触。false = 群消息出现关键词就发。"
+  },
+  "enable_private": { "description": "允许私聊", "type": "bool", "default": true },
+  "max_images": {
+    "description": "单次最多几张",
+    "type": "int",
+    "default": 3,
+    "slider": { "min": 1, "max": 10 },
+    "hint": "「涩图 x3」最多发这么多张；每张来自不同画廊。"
+  },
+  "image_mode": {
+    "description": "画质",
+    "type": "string",
+    "default": "resample",
+    "options": ["resample", "original"],
+    "labels": ["缩略/中等尺寸（宽 ≤1280，几十~几百 KB，无需 Cookie）", "原图（可能 2-7 MB，必须填 Cookie）"],
+    "obvious_hint": true,
+    "hint": "实测：匿名表站只能拿到 ≤1280 的 resample（原图直链 /fullimg 会返回 HTML 而不是图片）；填 Cookie 后单页 #img 直接就是原图（xres=org）。"
+  },
+  "image_transfer": {
+    "description": "发送方式",
+    "type": "string",
+    "default": "file",
+    "options": ["file", "base64"],
+    "labels": ["临时文件（默认，便于排错）", "base64（不落盘）"],
+    "obvious_hint": true,
+    "hint": "两种方式都由插件自己下载图片，不需要 NapCat 翻墙。实测：走 aiocqhttp(NapCat) 时 AstrBot 会把 Image 组件统一转成 base64:// 再发给协议端，所以两者对 NapCat 几乎等价；base64 只是省掉临时文件。"
+  },
+  "image_format": {
+    "description": "发送前的图片格式",
+    "type": "string",
+    "default": "auto",
+    "options": ["auto", "jpg", "png"],
+    "labels": ["原样（E站 多为 webp）", "转 JPEG（QQ 最通用）", "转 PNG（保留透明）"],
+    "obvious_hint": true,
+    "hint": "实测：E站 的 #img 大多是 webp（缩放图 7/8、原图 6/8），插件原样发送、AstrBot 不转格式、NapCat 按文件头识别 webp。若群里出现黑图/空白/要下载才能看，改成 jpg（透明会铺白底）。gif 永不转换，免得丢动画。缺 Pillow 或图被切断到解不开时自动退回原格式。"
+  },
+  "file_name_mode": {
+    "description": "临时图片的文件名",
+    "type": "string",
+    "default": "camera",
+    "options": ["camera", "hex", "keep"],
+    "labels": ["随机相机名 IMG_20261202_093411_a1b2", "随机 16 位十六进制", "保留 eh_<gid>_<page>（调试用）"],
+    "obvious_hint": true,
+    "hint": "默认不再用 eh_<画廊号>_<页码> —— 那等于把来源写进文件名，容易被审查按关键词命中。camera 模仿普通相机文件名（IMG_20261202_093726_e4ef.jpg），hex 是一串随机十六进制；两种都带随机后缀，冲突时自动换名不会互相覆盖。注意走 aiocqhttp 时 AstrBot 会把图片转成 base64 再交给协议端，文件名本身通常不传给 QQ；名字可见的场合是文件服务 URL、File 文件发送、以及其他平台（Telegram 等）。"
+  },
+  "page_pick": {
+    "description": "取哪一页",
+    "type": "string",
+    "default": "random",
+    "options": ["random", "first"],
+    "labels": ["画廊内随机一页", "永远第一页"],
+    "hint": "random 会先按页数随机选一个 25 页分组，再随机选页。"
+  },
+  "min_image_kb": {
+    "description": "跳过过小的页（KB）",
+    "type": "int",
+    "default": 40,
+    "slider": { "min": 0, "max": 300 },
+    "hint": "小于这个体积的页多半是版权页/文字页，自动换一页重试。0 = 不筛。"
+  },
+  "max_file_mb": {
+    "description": "单张体积上限（MB）",
+    "type": "int",
+    "default": 0,
+    "slider": { "min": 0, "max": 30 },
+    "hint": "0 = 不限（内部硬上限 40MB）。原图模式建议按需设置，QQ 发超大图容易被吞。"
+  },
+  "exclude_tags": {
+    "description": "排除 tag",
+    "type": "list",
+    "default": [],
+    "items": { "type": "string" },
+    "hint": "写的时候不用带负号，例如 [\"furry\",\"scat\"]。"
+  },
+  "send_caption": { "description": "附带标题和页码", "type": "bool", "default": false, "hint": "发送「标题 · 第 3/51 页 · gid」纯文本；注意标题里可能含日文/中文本名。" },
+  "dedup": { "description": "记住已发过的画廊", "type": "bool", "default": true, "hint": "记录在 data/plugin_data/astrbot_plugin_eh_setu/seen_ids.json，最多 4000 个 gid。" },
+  "content_guard": {
+    "description": "违法题材 tag 安全网",
+    "type": "bool",
+    "default": true,
+    "obvious_hint": true,
+    "hint": "与尺度无关，只拦截 child/loli/shota/incest 等 tag（用户透传的 tag 也会被过滤）。关掉后请自行确认所在地的合法性。"
+  },
+  "stop_event": { "description": "命中后阻止其他插件响应", "type": "bool", "default": true },
+  "error_notice": { "description": "失败时发提示消息", "type": "bool", "default": true },
+  "max_attempts": {
+    "description": "取图重试次数",
+    "type": "int",
+    "default": 8,
+    "slider": { "min": 1, "max": 20 },
+    "hint": "每次重试 = 换一本画廊（表站已删、无页链接、体积过小都会跳过）。"
+  },
+  "request_timeout": { "description": "单次请求超时（秒）", "type": "int", "default": 30, "slider": { "min": 5, "max": 180 } },
+  "api_min_interval_ms": {
+    "description": "请求最小间隔（毫秒）",
+    "type": "int",
+    "default": 300,
+    "slider": { "min": 0, "max": 5000 },
+    "hint": "实测连发 12 次搜索（约 8.6 秒）不会被拦，但 E站 有自动 DoS 防护，别设 0 太激进。0 = 不限。"
+  },
+  "gid_max": {
+    "description": "随机 gid 上限（0=自动）",
+    "type": "int",
+    "default": 0,
+    "hint": "随机取样用 &next=<随机 gid>。0 = 插件自动取表站最新一本的 gid（当前实测约 437 万）。"
+  },
+  "temp_ttl_minutes": { "description": "临时图片保留（分钟）", "type": "int", "default": 30, "slider": { "min": 1, "max": 720 } }
+}
