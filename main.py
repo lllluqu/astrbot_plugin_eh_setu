@@ -308,6 +308,10 @@ DEFAULT_CONF: dict[str, Any] = {
     "image_mode": "resample",
     "image_transfer": "file",
     "image_format": "auto",
+    "send_mode": "image",
+    "forward_name": "图集",
+    "forward_uin": "",
+    "forward_layout": "single",
     "file_name_mode": "camera",
     "page_pick": "random",
     "min_image_kb": 40,
@@ -1101,6 +1105,59 @@ class EHSetuPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[{PLUGIN_NAME}] save seen: {exc}")
 
+    # ---- 发送 ----
+    FORWARD_CAPABLE = ("aiocqhttp", "onebot", "napcat")
+
+    def _forward_supported(self, event: AstrMessageEvent) -> bool:
+        """合并转发（Node/Nodes）只有 OneBot 系协议端认。"""
+        try:
+            from astrbot.api.message_components import Node, Nodes  # noqa: F401
+        except Exception:
+            return False
+        try:
+            name = str(event.get_platform_name() or "").lower()
+        except Exception:
+            name = ""
+        if not name:
+            return True  # 拿不到平台名就让它试一次
+        return any(k in name for k in self.FORWARD_CAPABLE)
+
+    def _forward_identity(self, event: AstrMessageEvent) -> tuple[str, str]:
+        """转发卡片里显示的名字与 QQ 号（伪造的发件人）。"""
+        nick = str(self.conf.get("forward_name") or "").strip() or "图集"
+        uin = str(self.conf.get("forward_uin") or "").strip()
+        if not uin:
+            try:
+                uin = str(event.get_self_id() or "0")
+            except Exception:
+                uin = "0"
+        return nick, uin
+
+    async def _send_forward(self, event: AstrMessageEvent, items: list[dict[str, Any]]):
+        from astrbot.api.message_components import Image, Node, Nodes, Plain
+
+        nick, uin = self._forward_identity(event)
+        layout = str(self.conf.get("forward_layout") or "single").strip().lower()
+        want_caption = bool(self.conf.get("send_caption", False))
+
+        def one_node(pieces: list[Any]) -> Any:
+            return Node(content=pieces, name=nick, uin=uin)
+
+        def pieces_for(item: dict[str, Any]) -> list[Any]:
+            parts: list[Any] = [Image.fromBase64(base64.b64encode(item["data"]).decode())]
+            if want_caption and item.get("title"):
+                parts.insert(0, Plain(f"{item['title']}（第 {item['page']}/{item['pages']} 页）"))
+            return parts
+
+        if layout in ("each", "per_image", "每图一页"):
+            nodes = [one_node(pieces_for(item)) for item in items]
+        else:
+            merged: list[Any] = []
+            for item in items:
+                merged.extend(pieces_for(item))
+            nodes = [one_node(merged)]
+        yield event.chain_result([Nodes(nodes)])
+
     # ---- 主处理器 ----
     @filter.custom_filter(KeywordGate, False)
     async def on_keyword(self, event: AstrMessageEvent):
@@ -1142,6 +1199,19 @@ class EHSetuPlugin(Star):
             event.stop_event()
 
         transfer = str(self.conf.get("image_transfer") or "file")
+        mode = str(self.conf.get("send_mode") or "image").strip().lower()
+        if mode in ("forward", "node", "合并转发"):
+            if self._forward_supported(event):
+                try:
+                    async for out in self._send_forward(event, items):
+                        yield out
+                    self._save_seen()
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[{PLUGIN_NAME}] 合并转发发送失败，退回直接发图：{type(exc).__name__}: {exc}")
+            else:
+                logger.debug(f"[{PLUGIN_NAME}] 平台 {event.get_platform_name()} 不支持合并转发，退回直接发图")
+
         result = event.make_result()
         if self.conf.get("send_caption", False):
             notes = [f"{i['title']}（第 {i['page']}/{i['pages']} 页）" for i in items if i.get("title")]
