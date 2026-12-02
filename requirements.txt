@@ -1,0 +1,4 @@
+# aiohttp ships with AstrBot, so nothing is needed for an http:// proxy.
+# aiohttp has no built-in SOCKS support, so a socks5:// or socks5h:// proxy needs aiohttp-socks.
+# aiohttp-socks tops out at 0.12.0 - do NOT write >=2.x here (pip will fail).
+aiohttp-socks>=0.11.0
