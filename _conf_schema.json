@@ -94,7 +94,7 @@
     "hint": "实测：匿名表站只能拿到 ≤1280 的 resample（原图直链 /fullimg 会返回 HTML 而不是图片）；填 Cookie 后单页 #img 直接就是原图（xres=org）。"
   },
   "image_transfer": {
-    "description": "发送方式",
+    "description": "图片传输方式",
     "type": "string",
     "default": "file",
     "options": ["file", "base64"],
@@ -110,6 +110,38 @@
     "labels": ["原样（E站 多为 webp）", "转 JPEG（QQ 最通用）", "转 PNG（保留透明）"],
     "obvious_hint": true,
     "hint": "实测：E站 的 #img 大多是 webp（缩放图 7/8、原图 6/8），插件原样发送、AstrBot 不转格式、NapCat 按文件头识别 webp。若群里出现黑图/空白/要下载才能看，改成 jpg（透明会铺白底）。gif 永不转换，免得丢动画。缺 Pillow 或图被切断到解不开时自动退回原格式。"
+  },
+  "send_mode": {
+    "description": "发送方式",
+    "type": "string",
+    "default": "image",
+    "options": ["image", "forward"],
+    "labels": ["直接发图片", "合并转发（伪转发，抗吞）"],
+    "obvious_hint": true,
+    "hint": "forward = 把本次的图打包成一张「聊天记录」卡片（OneBot 的 node / 合并转发）。QQ 对卡片的处理跟单张大图不同，很多人用它绕过图片被吞。实现走 AstrBot 自己的 Node/Nodes 组件，aiocqhttp 适配器会自动调 send_group_forward_msg / send_private_forward_msg，群聊私聊都对（实测 AstrBot v4.29.4 源码）。只对 OneBot 系协议端有效：平台不支持、或转发抛异常时会自动退回直接发图，消息不会整条消失。卡片上的名字/QQ 号见下面两项。注意卡片需要点开才能看图，缩略位置只显示前几条预览。"
+  },
+  "forward_name": {
+    "description": "转发卡片显示的名字",
+    "type": "string",
+    "default": "图集",
+    "obvious_hint": true,
+    "hint": "卡片封面写「来自 图集 的聊天记录」，点开每一页也显示这个名字。随便填，随便伪装。"
+  },
+  "forward_uin": {
+    "description": "转发卡片显示的 QQ 号",
+    "type": "string",
+    "default": "",
+    "obvious_hint": true,
+    "hint": "留空 = 用机器人自己的 QQ 号（最稳）。填别的号只是卡片上显示的文本，部分协议端会校验号是否真实，失败会退回直接发图。"
+  },
+  "forward_layout": {
+    "description": "转发卡片内部布局",
+    "type": "string",
+    "default": "single",
+    "options": ["single", "each"],
+    "labels": ["所有图放一页", "每张图一页"],
+    "obvious_hint": true,
+    "hint": "single = 卡片 1 页里放 N 张图，点开一次看全；each = N 页每页一张（配 send_caption 时每页带画廊标题）。"
   },
   "file_name_mode": {
     "description": "临时图片的文件名",
