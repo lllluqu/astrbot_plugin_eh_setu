@@ -119,6 +119,27 @@ QQ 提示：几 MB 的原图在 QQ 上容易被吞或触发重新压缩，想稳
 
 ---
 
+### 2.6 直接发图 vs 伪造转发（配置项 `send_mode`）
+
+`send_mode` 两个值：
+
+| 值 | 发出去的东西 |
+|---|---|
+| `image`（默认） | 普通图片消息，N 张挤在一条里 |
+| `forward` | 一张「聊天记录」卡片（OneBot 的 node / 合并转发），QQ 里显示成「来自 XXX 的聊天记录」，点开才看图 |
+
+转发模式内部：图片一律走 `base64://`（**不落盘**，实测临时目录零残留），每张图一个 `Node`（`forward_layout=each`）或全部塞进一个 `Node`（默认 `single`）。卡片上显示的名字/QQ 号由 `forward_name` / `forward_uin` 决定 —— 名字随便填（默认「图集」），QQ 号留空就用机器人自己的（填别人的号只是卡片上的文本，部分协议端会校验，校验失败会退回直接发图）。
+
+**实测到什么程度，说清楚：**
+
+- 已实测：`Node` / `Nodes` 组件在 AstrBot v4.29.4 里存在（`astrbot/core/message/components.py` 的 `Node(content, **kwargs)` 把 `Image|Record` 自动转成 `base64://`，注释写明这是为了「跨 bot 转发时 base64 更可靠」）；`astrbot/core/platform/sources/aiocqhttp/aiocqhttp_platform_adapter.py` 见到 `Nodes` 就调 `call_api("send_group_forward_msg")`（私聊调 `send_private_forward_msg`），**所以群聊和私聊都支持，不需要 NapCat 开任何特殊功能**；旧的 `Image` 走 `call_api("send_group_message", {"file": "base64://..."})`，所以转发并不是 NapCat 专属能力。
+- 未实测（也测不了，我这里没有你的 QQ）：**转发到底比直接发图少被吞多少**。这取决于对方客户端版本、图片尺寸、账号权重，属于只能你自己在群里观察的东西。插件只保证两件事：开了 `forward` 就一定走卡片；卡片构造失败或平台不认 node 段（比如 Telegram）**自动退回直接发图**，不会整条消息消失。
+- 转发的真实好处是确定的：卡片里的图是内联 base64，**协议端不需要再去下载或读本地文件**，链路比 `file` 短；另外卡片里的图不会作为独立图片消息进入 QQ 的图片审核流程（它以聊天记录的附件形式存在）。至于最终能不能显示，QQ 说了算。
+
+代价也要知道：卡片要点开才看得到图，封面只显示前几条预览；有些客户端/老版本 QQ 对 node 支持不好（这时会看到退回的直接发图）。只对 OneBot 系协议端有效（`aiocqhttp` / `onebot` / `napcat`）。
+
+---
+
 ## 3. 触发写法
 
 | 消息 | 效果 |
@@ -172,7 +193,7 @@ E站 有 10 个分类，用配置项 `categories` 开关：**列表里保留哪�
 
 ---
 
-## 5. 配置项（`_conf_schema.json`，共 29 项）
+## 5. 配置项（`_conf_schema.json`，共 33 项）
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -191,6 +212,10 @@ E站 有 10 个分类，用配置项 `categories` 开关：**列表里保留哪�
 | `image_transfer` | `file` | `file` 临时文件 / `base64` 不落盘。走 NapCat 时 AstrBot 反正会转成 `base64://`，两者几乎等价（详见 2.4） |
 | `image_format` | `auto` | **发前的格式处理**：`auto` 原样（E站 多为 webp）/ `jpg` 转 JPEG（QQ 最通用）/ `png` 转 PNG（照片会胖几倍，别用）。gif 永不转 |
 | `file_name_mode` | `camera` | **临时图片的文件名**：`camera` 随机相机名 `IMG_20261202_093726_e4ef.jpg` / `hex` 16 位随机十六进制 / `keep` 旧的 `eh_<gid>_<page>`（调试用）。详见 2.5 |
+| `send_mode` | `image` | **`image` 直接发图片 / `forward` 伪造合并转发**（聊天记录卡片，抗吞，详见 2.6）。`forward` 失败或平台不认会自动退回 `image` |
+| `forward_name` | `图集` | 卡片显示的名字（「来自 图集 的聊天记录」），随便伪装 |
+| `forward_uin` | 空 | 卡片显示的 QQ 号；留空 = 机器人自己号最稳 |
+| `forward_layout` | `single` | `single` 所有图放一页 / `each` 每张图一页（配 `send_caption` 时每页带标题） |
 | `page_pick` | `random` | `random` 画廊内随机一页（先随机 25 页分组）/ `first` 永远第一页 |
 | `min_image_kb` | `40` | 小于此体积的页视为版权页/文字页，自动换页；`0` 不筛 |
 | `max_file_mb` | `0` | 单张体积上限，`0` = 不限（内部硬上限 40MB） |
