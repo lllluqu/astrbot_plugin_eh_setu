@@ -1,0 +1,15 @@
+name: astrbot_plugin_eh_setu
+display_name: 涩图 · e-hentai males only
+version: 1.3.0
+author: DeepSeek Harness（请改成你的名字）
+desc: >-
+  消息中包含【色图】【涩图】【涩涩】等关键词时，从 e-hentai 的 tag m:"males only$" 下随机抽取画廊页图片，
+  发送到群聊或私聊。支持一次请求多张、透传额外 tag，支持 http / socks5 代理；
+  默认匿名取 1280px 缩放图（无需 Cookie），配置 Cookie 后可取原图，可切换表站 e-hentai / 里站 exhentai。
+  支持 10 个分类（Doujinshi/Manga/Artist CG/Game CG/Image Set/Cosplay/Asian Porn/Non-H/Western/Misc）逐项开关。
+  E站 的页图多为 webp，可用 image_format=jpg 强制转成 JPEG 以提高 QQ 兼容性（转换失败自动退回原格式）。
+  临时图片默认用随机相机名（IMG_20261202_093726_e4ef.jpg）落盘再发送，不再把画廊编号写进文件名。
+  图片全部由插件自行下载，走插件配置的代理；aiocqhttp 下 AstrBot 会统一转成 base64 交给协议端，不要求 NapCat 能翻墙。
+short_desc: 关键词触发，从 e-hentai males only 随机发图（代理 / Cookie 原图 / 10 分类开关 / webp→jpg 转码 / 随机文件名）
+repo: ""
+astrbot_version: ">=4.16.0"
