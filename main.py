@@ -61,6 +61,9 @@ GID_MAX_FALLBACK = 4400000
 
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"}
 HARD_MAX_BYTES = 40 * 1024 * 1024
+MIN_SAFE_INTERVAL_MS = 400  # 低于这个间隔会被 e站 节流（实测 0ms 连打数发 → HTTP 200 但 0 行）
+# Telegram Bot API 的 send_photo 上限 10MB，这里留一点余量（超了先压缩，压不下换一张）
+TELEGRAM_PHOTO_LIMIT = 9 * 1024 * 1024
 
 # 只保留这些 cookie 键：cf_clearance 与浏览器 UA/TLS 指纹绑定，跨端复用只会失败，必须丢掉
 COOKIE_KEEP = {
@@ -75,11 +78,16 @@ COOKIE_KEEP = {
     "hath_perks",
 }
 
-COUNT_RE = re.compile(r"^(?:[xX×*])?(\d{1,2})(?:张|枚|页|连|p|P|pcs?)?$")
-TAG_RE = re.compile(r"^-{0,2}[A-Za-z0-9_()\[\].*:+/'<>$-]{1,64}$")
+COUNT_RE = re.compile(r"^(?:[xX×*])?(\d{1,3})(?:张|枚|页|连|p|P|pcs?)?$")
+# 允许 e 站写法：命名空间前缀、引号、$ 精确匹配、`-` 排除。
+# \u2060 是我们内部的「引号内空格」占位符，见 WORD_JOIN。
+TAG_RE = re.compile(r"^-{0,2}[A-Za-z0-9_()\[\].*:+/\x27\x22<>$\u2060-]{1,128}$")
+WORD_JOIN = "\u2060"  # 引号里的空格先换成它，避免 `m:"males only$"` 被拆成两个 token
+QUOTE_SPAN_RE = re.compile(r'"([^"\n]{1,128})"')
 AT_NOISE_RE = re.compile(r"@[\w\u4e00-\u9fff\-]+\(\d+\)")
 URLISH_RE = re.compile(r"^(?:https?|ftp|www\.)[:/]", re.IGNORECASE)
 URL_STRIP_RE = re.compile(r"(?:https?://|ftp://|www\.)\S+", re.IGNORECASE)
+MAX_TAG_TOKENS = 8   # 一次最多透传多少个用户 tag（再多搜索结果基本为 0；数量不受此上限影响）
 
 GALLERY_LINK_RE = re.compile(r"""["'](?:https?://[^"']*?)?/g/(\d+)/([0-9a-f]{10})/?(?:[^"']*?)["']""")
 SLINK_RE = re.compile(r"""["'](?:https?://[^"']*?)?/s/([0-9a-f]{10})/(\d+)-(\d+)["']""")
@@ -218,7 +226,9 @@ CATEGORY_ALIASES: dict[str, str] = {
 CATEGORY_ALL: list[str] = list(CATEGORY_BITS.keys())
 CATEGORY_ALL_MASK = sum(CATEGORY_BITS.values())  # 1023：服务端视为「不过滤」
 
-ROW_CAT_ANY_RE = re.compile(r"""<div[^>]*class="cn (ct[0-9a])"[^>]*>(.*?)</div>""", re.IGNORECASE | re.DOTALL)
+ROW_CAT_ANY_RE = re.compile(
+    r"""<div([^>]*class="(?:cn|cs) (ct[0-9a])"[^>]*)>(.*?)</div>""", re.IGNORECASE | re.DOTALL
+)
 ROW_LINK_RE = re.compile(r"""<a\s+href="(?:https?://[^"]*?)?/g/(\d+)/([0-9a-f]{10})/""", re.IGNORECASE)
 
 
@@ -308,6 +318,9 @@ DEFAULT_CONF: dict[str, Any] = {
     "image_mode": "resample",
     "image_transfer": "file",
     "image_format": "auto",
+    "auto_webp_to_jpg": True,
+    "strict_image_integrity": True,
+    "telegram_max_mb": 0,
     "send_mode": "image",
     "forward_name": "图集",
     "forward_uin": "",
@@ -324,7 +337,7 @@ DEFAULT_CONF: dict[str, Any] = {
     "error_notice": True,
     "max_attempts": 8,
     "request_timeout": 30,
-    "api_min_interval_ms": 300,
+    "api_min_interval_ms": 500,
     "gid_max": 0,
     "temp_ttl_minutes": 30,
 }
@@ -346,7 +359,12 @@ def sanitize_tags(tags: list[str], guard: bool = True) -> list[str]:
         if not tag or URLISH_RE.match(tag):
             continue
         neg = tag.startswith("-")
-        body = (tag[1:] if neg else tag).replace(" ", "_")
+        body = tag[1:] if neg else tag
+        if '"' in body:
+            # 引号写法原样交给 E 站（`m:"males only$"`、`"long legs"` 都是精确短语）
+            body = body.replace(WORD_JOIN, " ")
+        else:
+            body = body.replace(WORD_JOIN, "_").replace(" ", "_")
         if guard and not neg:
             core = NAMESPACE_RE.sub("", body.lower()).strip('"').rstrip("$")
             parts = core.split(":")
@@ -401,17 +419,22 @@ def parse_request(
     if hit is None:
         return None
     pos, klen = hit
-    tokens = [t for t in re.split(r"[\s,，、;；。.!！?？~～]+", clean[pos + klen :]) if t]
-    head_tokens = [t for t in re.split(r"[\s,，、;；。.!！?？~～]+", clean[:pos]) if t]
+    # 引号里的空格不换行：`m:"males only$"`、`"long legs"` 必须是一个 token
+    clean = QUOTE_SPAN_RE.sub(lambda m: '"' + m.group(1).replace(" ", WORD_JOIN) + '"', clean)
+    sep_re = r"[\s,，、;；。.!！?？~～]+"
+    tokens = [t for t in re.split(sep_re, clean[pos + klen :]) if t]
+    head_tokens = [t for t in re.split(sep_re, clean[:pos]) if t]
     count = 1
-    consumed = 0
-    for idx, tok in enumerate(tokens[:3]):
+    count_idx: Optional[int] = None
+    # 数量可以在 tag 之后（涩图 xxx xxx 3）、之前（涩图 3 xxx）或紧贴（涩图3 / 涩图x3）。
+    # 取整个尾部里最后一个「纯数量」token，其余 token 全部当 tag —— 否则
+    # `涩图 artist:nullq 3` 里的 artist:nullq 会被连着丢掉。
+    for idx, tok in enumerate(tokens):
         m = COUNT_RE.match(tok)
         if m:
             count = max(1, min(int(max_images), int(m.group(1))))
-            consumed = idx + 1
-            break
-    else:
+            count_idx = idx
+    if count_idx is None:
         for tok in reversed(head_tokens[-3:]):
             m = COUNT_RE.match(tok)
             if m:
@@ -419,11 +442,19 @@ def parse_request(
                 break
     tags: list[str] = []
     if tag_passthrough:
-        for tok in tokens[consumed:]:
-            if re.fullmatch(r"[\d\W_]+", tok) or URLISH_RE.match(tok):
+        for idx, tok in enumerate(tokens):
+            if COUNT_RE.match(tok):
+                continue  # 像数量的 token 不当 tag（带引号除外：`"3p"` 一定是 tag）
+            if not tok.startswith(('"', "-")) and (
+                re.fullmatch(r"\d{1,3}|[\W_]+", tok) or URLISH_RE.match(tok)
+            ):
+                continue  # 1-3 位纯数字（数量候选）/ 纯符号 / 链接残留；4 位以上纯数字是真 tag（实测 `m:"males only$" 2020` 有 150 本），带引号更不用拆
+            if not TAG_RE.match(tok):
                 continue
-            if TAG_RE.match(tok):
+            if tok not in tags:
                 tags.append(tok)
+            if len(tags) >= MAX_TAG_TOKENS:
+                break
     return count, tags
 
 
@@ -453,16 +484,23 @@ def build_search_url(
 
 def parse_search_page(html: str) -> tuple[list[tuple[str, str, Optional[str]]], Optional[int]]:
     """解析搜索结果行：(gid, token, 分类) 列表 + 命中总数。"""
-    links: list[tuple[str, str, int]] = []
-    seen: set[str] = set()
+    idx_by_gid: dict[str, int] = {}
+    links: list[tuple[str, str, list[int]]] = []
     for m in ROW_LINK_RE.finditer(html):
         gid, token = m.group(1), m.group(2)
-        if gid in seen:
+        if gid in idx_by_gid:
+            links[idx_by_gid[gid]][2].append(m.start())  # 缩略图模式一行两个链接
             continue
-        seen.add(gid)
-        links.append((gid, token, m.start()))
+        idx_by_gid[gid] = len(links)
+        links.append((gid, token, [m.start()]))
 
-    cat_cells = [(m.group(1), m.group(2), m.start()) for m in ROW_CAT_ANY_RE.finditer(html)]
+    # 分类单元格：Compact 是 `cn ctN`，登录态缩略图布局是 `cs ctN`。
+    # 侧栏「分类开关」表单里的 `cs ctN`（id="cat_N" / toggle_category）不是结果行，必须剔掉。
+    cat_cells = [
+        (m.group(2), m.group(3), m.start())
+        for m in ROW_CAT_ANY_RE.finditer(html)
+        if "toggle_category" not in m.group(1) and 'id="cat_' not in m.group(1)
+    ]
     cats = _pair_categories(links, cat_cells)
 
     pairs: list[tuple[str, str, Optional[str]]] = [
@@ -481,27 +519,32 @@ def parse_search_page(html: str) -> tuple[list[tuple[str, str, Optional[str]]], 
 
 
 def _pair_categories(
-    links: list[tuple[str, str, int]],
+    links: list[tuple[str, str, list[int]]],
     cat_cells: list[tuple[str, str, int]],
 ) -> list[Optional[str]]:
     """把每个画廊链接配到距离最近的分类单元格。
 
-    Compact 模式一行两个 `cn ctN`（glcat 列 + glthumb 内），都在 glname 链接之前（实测约 1400 字符）；
-    缩略图模式分类可能在链接之后，所以两边都看，并保证一个单元格只被一行占用。
+    Compact：一行两个 `cn ctN`（glcat 列 + glthumb 内），都在 glname 链接之前（实测约 1400 字符）。
+    登录态缩略图布局：一行也有两个链接（封面 + 标题），分类在 `gl5t` 内的 `cs ctN`，位于标题链接之后，
+    一行能有三四千字符 —— 所以窗口放宽，并把该行的两个链接位置都拿来配对。
     """
     used: set[int] = set()
     cats: list[Optional[str]] = []
-    for _gid, _token, lpos in links:
+    window = 9000
+    for _gid, _token, positions in links:
         best_i: Optional[int] = None
-        best_d = 4000
+        best_d = window
         for i, (css, label, cpos) in enumerate(cat_cells):
-            if i in used or cpos > lpos + 4000 or cpos < lpos - 4000:
+            if i in used:
                 continue
-            dist = abs(cpos - lpos)
-            if cpos >= lpos:
-                dist += 300  # 同距离时优先链接之前的单元格（glcat 列在 glname 左边）
-            if dist < best_d:
-                best_d, best_i = dist, i
+            for lpos in positions:
+                if cpos > lpos + window or cpos < lpos - window:
+                    continue
+                dist = abs(cpos - lpos)
+                if cpos >= lpos:
+                    dist += 300  # 同距离时优先链接之前的单元格（glcat 列在 glname 左边）
+                if dist < best_d:
+                    best_d, best_i = dist, i
         if best_i is None:
             cats.append(None)
             continue
@@ -612,6 +655,82 @@ def guess_ext_from_bytes(data: bytes) -> Optional[str]:
     return None
 
 
+def _pillow_decode_check(data: bytes) -> tuple[bool, str]:
+    """用 Pillow 真解一次。AstrBot 自带 pillow（v4.29.4 requirements.txt 里有 pillow>=11.2.1），
+    导入失败也不算错，只是少一层保险。返回 (能不能解, 说明)。"""
+    try:
+        import io
+
+        from PIL import Image
+    except ImportError:
+        return True, "pillow 不可用"
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            fmt = str(img.format or "")
+            img.verify()  # 结构检查：PNG/GIF 的截断在这里就失败
+        # verify() 会让实例不可再用，重新开一次才能真正读像素（JPEG 的截断只有 load 才发现）
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+            return True, fmt
+    except Exception as exc:  # noqa: BLE001  UnidentifiedImageError / OSError("image file is truncated") 等
+        return False, f"{type(exc).__name__}: {exc}"
+    return False, "解码失败"
+
+
+def image_is_truncated(data: bytes, ext: str = "") -> Optional[str]:
+    """只看容器/结束标记，不用第三方库，专抓「流被切断」这种半截文件。
+    返回 None = 容器完整；否则返回问题描述。注意只判「少」，多出来的尾部填充不算错。"""
+    if not data:
+        return "0 字节"
+    n = len(data)
+    if ext == "webp" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        declared = int.from_bytes(data[4:8], "little") + 8
+        if n < declared:
+            return f"webp 容器声明 {declared} 字节，实际只有 {n} 字节"
+        return None
+    if ext in ("jpg", "jpeg") or data[:3] == b"\xff\xd8\xff":
+        if data[:3] != b"\xff\xd8\xff":
+            return "不是 JPEG"
+        if b"\xff\xd9" not in data[-64:]:
+            return "JPEG 缺结束标记 FFD9"
+        return None
+    if ext == "png" or data[:8] == b"\x89PNG\r\n\x1a\n":
+        if data[:8] != b"\x89PNG\r\n\x1a\n":
+            return "不是 PNG"
+        body = data.rstrip(b"\x00")  # 允许尾部 0 填充
+        if body[-12:] == b"\x00\x00\x00\x00IEND\xaeB\x60\x82":
+            return None  # 标准结尾：IEND + 固定 CRC
+        idx = body.rfind(b"IEND")
+        if idx < 0:
+            return "PNG 缺 IEND 结束块"
+        if body[idx + 4 : idx + 8] != b"\xae\x42\x60\x82":
+            return "PNG 的 IEND 结束块不完整（尾部被截断）"
+        return None
+    if ext == "gif" or data[:6] in (b"GIF87a", b"GIF89a"):
+        body = data.rstrip(b"\x00")  # 允许尾部 0 填充
+        if not body or body[-1] != 0x3B:
+            return "GIF 缺结束块 0x3B（结束块应在文件末尾）"
+        return None
+    return None
+
+
+def validate_image_bytes(data: bytes, ext: str = "") -> Optional[str]:
+    """发送前的完整性判定。返回 None = 可以发；否则返回原因。
+    截断图在 Telegram 会得到 BadRequest: Image_process_failed，
+    在 NapCat/QQ 会得到 Highway httpUpload ... code 921 —— 所以宁可不发这一张。"""
+    if not data:
+        return "0 字节"
+    if data[:1] in (b"<", b"{", b"["):
+        return "拿到的不是图片（HTML/JSON）"
+    problem = image_is_truncated(data, ext)
+    if problem:
+        return problem
+    ok, detail = _pillow_decode_check(data)
+    if not ok:
+        return f"解码失败（{detail}）"
+    return None
+
+
 def convert_image_bytes(data: bytes, ext: str, target: str) -> tuple[bytes, str]:
     """按需转码。E站 的 #img 大多是 webp（实测 resample 7/8、original 6/8），
     而 QQ 各版本/各端对 webp 的显示并不完全一致，所以留一个转码开关。
@@ -716,6 +835,7 @@ class EHentaiClient:
         self._session_key: Optional[tuple] = None
         self._api_lock = asyncio.Lock()
         self._last_ts = 0.0
+        self._throttle_warned = False
         self._cookie_extra: dict[str, str] = {}
         self._cookie_ts = 0.0
         self._gid_max = int(conf.get("gid_max") or 0)
@@ -790,8 +910,16 @@ class EHentaiClient:
             ms = int(self.conf.get("api_min_interval_ms") or 0)
         except (TypeError, ValueError):
             ms = 0
-        if ms <= 0:
-            return
+        if ms < MIN_SAFE_INTERVAL_MS:
+            # 实测：把间隔设成 0 连续打几发，e站 会返回「HTTP 200 但 0 行」的节流页，
+            # 表现为「tag 在这一页没有命中」，看起来像 tag 没结果。所以这里兜一个下限。
+            if not self._throttle_warned:
+                self._throttle_warned = True
+                logger.warning(
+                    f"[{PLUGIN_NAME}] api_min_interval_ms={ms} 太小，e站 会节流（实测返回空页）；"
+                    f"已按 {MIN_SAFE_INTERVAL_MS}ms 节流"
+                )
+            ms = MIN_SAFE_INTERVAL_MS
         wait = (self._last_ts + ms / 1000.0) - time.time()
         if wait > 0:
             await asyncio.sleep(wait)
@@ -942,20 +1070,48 @@ class EHentaiClient:
     ) -> tuple[bytes, str]:
         limit_mb = int(self.conf.get("max_file_mb") or 0)
         cap = min(HARD_MAX_BYTES, limit_mb * 1024 * 1024) if limit_mb > 0 else HARD_MAX_BYTES
+        strict = bool(self.conf.get("strict_image_integrity", True))
         async with self._api_lock:
             st, body = await self._get(url, referer=referer, use_cookie=cookie, tolerant=tolerant)
-        partial = self._truncated
-        self._truncated = ""
-        if st != 200:
-            raise EhError(f"图片下载 HTTP {st}")
-        if body[:1] == b"<":
-            raise EhError("拿到的不是图片而是 HTML（Cookie 失效或 hath 链接已过期）")
-        if len(body) > cap:
-            raise EhError(f"图片 {len(body) // 1024}KB 超过上限 max_file_mb={limit_mb or f'{HARD_MAX_BYTES // 1048576}(硬上限)'}")
-        if partial:
-            logger.warning(f"[{PLUGIN_NAME}] 图片流被提前切断，仍按 {len(body) // 1024}KB 发送：{partial}")
-        self.last_fetch_truncated = bool(partial)
-        return body, guess_ext_from_bytes(body) or guess_ext_from_url(url)
+            partial = self._truncated
+            self._truncated = ""
+            if st != 200:
+                raise EhError(f"图片下载 HTTP {st}")
+            if body[:1] == b"<":
+                raise EhError("拿到的不是图片而是 HTML（Cookie 失效或 hath 链接已过期）")
+            if len(body) > cap:
+                raise EhError(f"图片 {len(body) // 1024}KB 超过上限 max_file_mb={limit_mb or f'{HARD_MAX_BYTES // 1048576}(硬上限)'}")
+            ext = guess_ext_from_bytes(body) or guess_ext_from_url(url)
+            problem = validate_image_bytes(body, ext) if strict else (f"流被切断：{partial}" if partial else None)
+            if problem and tolerant:
+                # CDN/代理常只掐一次：同一 URL 严格重读一次（tolerant=False 时 _get 不吞 ClientPayloadError）
+                st2, body2 = await self._get(url, referer=referer, use_cookie=cookie, tolerant=False)
+                partial2 = self._truncated
+                self._truncated = ""
+                if st2 == 200 and not partial2:
+                    ext2 = guess_ext_from_bytes(body2) or guess_ext_from_url(url)
+                    problem2 = validate_image_bytes(body2, ext2) if strict else None
+                    if not problem2:
+                        if len(body2) > cap:
+                            raise EhError(f"图片 {len(body2) // 1024}KB 超过上限 max_file_mb={limit_mb or '硬上限'}")
+                        self.last_fetch_truncated = False
+                        logger.info(
+                            f"[{PLUGIN_NAME}] 第一次被切断（{problem}），重取成功：{len(body2) // 1024}KB .{ext2}"
+                        )
+                        return body2, ext2
+                    problem = f"重取后仍不完整：{problem2}"
+                else:
+                    problem = f"重取也被切断：{partial2 or problem}"
+            if problem:
+                if not strict:
+                    logger.warning(f"[{PLUGIN_NAME}] strict_image_integrity=false，仍按 {len(body) // 1024}KB 发送：{problem}")
+                    self.last_fetch_truncated = True
+                    return body, ext
+                # 半截文件发出去只会被 Telegram 判 Image_process_failed、被 QQ 判 Highway 921，
+                # 所以这张直接不要，换页/换画廊重试。
+                raise EhError(f"图片不完整，跳过这张：{problem}（{len(body) // 1024}KB）")
+            self.last_fetch_truncated = False
+            return body, ext
 
     async def probe_total(self, query: str, cat_mask: int = 0) -> Optional[int]:
         _pairs, total = await self.search(
@@ -1014,6 +1170,7 @@ class EHSetuPlugin(Star):
         self.data_dir = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
         self.seen_ids: set[str] = set()
         self._taken_names: set[str] = set()
+        self._platform_hint: str = ""
         self._sweep_task: Optional[asyncio.Task] = None
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -1041,6 +1198,57 @@ class EHSetuPlugin(Star):
             return int(self.conf.get(key) if self.conf.get(key) is not None else default)
         except (TypeError, ValueError):
             return default
+
+    # ---- 平台适配（Telegram 的 send_photo 是服务端重编码，比 QQ 更容易拒图） ----
+    def _is_telegram(self) -> bool:
+        return "telegram" in (self._platform_hint or "")
+
+    def _target_format(self, ext: str) -> str:
+        target = str(self.conf.get("image_format") or "auto").strip().lower()
+        if target in {"jpg", "png"}:
+            return target
+        # Telegram Bot API 对 Image 走 send_photo，webp（尤其动图 webp）经常被服务端判
+        # Image_process_failed；这里默认在 Telegram 上自动转 jpg（AstrBot 自带 Pillow）。
+        if ext == "webp" and bool(self.conf.get("auto_webp_to_jpg", True)) and self._is_telegram():
+            return "jpg"
+        return "auto"
+
+    def _fit_platform_size(self, data: bytes, ext: str) -> tuple[bytes, str, str]:
+        """Telegram send_photo 超过 10MB 必然失败。超了先压一遍，压不下去就换一张。
+        返回 (字节, 扩展名, 原因)；原因非空表示这张要跳过。"""
+        if not self._is_telegram() or ext == "gif":
+            return data, ext, ""
+        mb = self._int("telegram_max_mb", 0)
+        limit = mb * 1024 * 1024 if mb > 0 else TELEGRAM_PHOTO_LIMIT
+        if len(data) <= limit:
+            return data, ext, ""
+        try:
+            import io
+
+            from PIL import Image
+        except ImportError:
+            return data, ext, f"这张 {len(data) // 1024}KB 超过 Telegram 上限，且环境里没有 Pillow 可压缩"
+        try:
+            img = Image.open(io.BytesIO(data))
+            img.load()
+            scale = 1.0
+            for _ in range(4):
+                w, h = img.size
+                cur = img if scale >= 1.0 else img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+                src = cur.convert("RGB") if cur.mode not in {"RGB", "L"} else cur
+                for quality in (90, 80, 70, 60):
+                    out = io.BytesIO()
+                    src.save(out, "JPEG", quality=quality)
+                    blob = out.getvalue()
+                    if len(blob) <= limit:
+                        logger.info(
+                            f"[{PLUGIN_NAME}] Telegram 体积适配：{len(data) // 1024}KB -> {len(blob) // 1024}KB（jpg q{quality}, scale {scale:.2f}）"
+                        )
+                        return blob, "jpg", ""
+                scale *= 0.8
+        except Exception as exc:  # noqa: BLE001
+            return data, ext, f"压缩失败（{type(exc).__name__}: {exc}），这张 {len(data) // 1024}KB 超过 Telegram 上限"
+        return data, ext, f"压到 {len(data) // 1024}KB 之后仍超过 Telegram 上限，换一张"
 
     # ---- 生命周期 ----
     async def initialize(self) -> None:
@@ -1162,6 +1370,10 @@ class EHSetuPlugin(Star):
     @filter.custom_filter(KeywordGate, False)
     async def on_keyword(self, event: AstrMessageEvent):
         self._sync_runtime()
+        try:
+            self._platform_hint = str(event.get_platform_name() or "").lower()
+        except Exception:  # noqa: BLE001
+            self._platform_hint = ""
         self._taken_names.clear()
         keywords = [str(k) for k in self._as_list(self.conf.get("keywords")) if str(k).strip()]
         parsed = parse_request(event.get_message_str(), keywords, max(1, self._int("max_images", 3)))
@@ -1262,6 +1474,12 @@ class EHSetuPlugin(Star):
                 last_error = str(exc)
                 continue
             if not pairs3:
+                if total == 0:
+                    # 服务器明确回答「没有结果」：tag 组合本身不存在，翻页也不会出现
+                    raise EhError(
+                        f"tag 组合在{'里站' if self.client.site() == 'exhentai' else '表站'}没有结果：{query}"
+                        "（tag 必须是 e站 的写法；不带引号的空格会被当成两个 tag 相乘）"
+                    )
                 empty_pages += 1
                 last_error = (
                     f"tag「{query}」在这一页没有命中"
@@ -1284,11 +1502,14 @@ class EHSetuPlugin(Star):
                 last_error = f"这一页 25 本都不在启用的分类里（{','.join(sorted(enabled_cats or []))}），分类开得太窄"
                 continue
             random.shuffle(pairs)
+            # 小池子的 tag（例如 `m:"males only$" 2010` 只有 30 本）配上去重，问几次之后会
+            # 全部「已发过」而取不到图 —— 这种 tag 直接允许重复。
+            dedup_now = dedup and (total if total is not None else 100000) > max(100, need * 20)
             progressed = False
             for gid, token in pairs:
                 if len(items) >= need:
                     break
-                if dedup and gid in self.seen_ids:
+                if dedup_now and gid in self.seen_ids:
                     continue
                 try:
                     item = await self._pick_one(gid, token, enabled_cats)
@@ -1351,8 +1572,8 @@ class EHSetuPlugin(Star):
             if ext not in IMAGE_EXTS:
                 last_reason = f"不支持的格式 .{ext}"
                 continue
-            data, ext = convert_image_bytes(data, ext, str(self.conf.get("image_format") or "auto"))
-            target_fmt = str(self.conf.get("image_format") or "auto").strip().lower()
+            target_fmt = self._target_format(ext)
+            data, ext = convert_image_bytes(data, ext, target_fmt)
             if target_fmt in {"jpg", "png"} and ext not in {target_fmt, "jpeg", "gif"}:
                 # 转码没成多半是 CDN 把流切断了（webp 被切后 Pillow 连解码器都建不起来）：严格重取一次再转
                 try:
@@ -1366,8 +1587,17 @@ class EHSetuPlugin(Star):
                     logger.debug(f"[{PLUGIN_NAME}] 转码前严格重取失败，保持 .{ext} 发送：{exc2}")
                 else:
                     data, ext = convert_image_bytes(data2, ext2, target_fmt)
+            data, ext, too_big = self._fit_platform_size(data, ext)
+            if too_big:
+                last_reason = too_big
+                continue
             if min_kb > 0 and len(data) < min_kb * 1024:
                 last_reason = f"第 {page} 页只有 {len(data) // 1024}KB（小于 min_image_kb={min_kb}），可能是文字页"
+                continue
+            # 发送前的最后一道闸：不管字节来自哪里，必须是完整图片
+            problem = validate_image_bytes(data, ext)
+            if problem:
+                last_reason = f"图片不完整：{problem}（{len(data) // 1024}KB）"
                 continue
             return {
                 "gid": gid,
