@@ -132,11 +132,29 @@ QQ 提示：几 MB 的原图在 QQ 上容易被吞或触发重新压缩，想稳
 
 **实测到什么程度，说清楚：**
 
-- 已实测：`Node` / `Nodes` 组件在 AstrBot v4.29.4 里存在（`astrbot/core/message/components.py` 的 `Node(content, **kwargs)` 把 `Image|Record` 自动转成 `base64://`，注释写明这是为了「跨 bot 转发时 base64 更可靠」）；`astrbot/core/platform/sources/aiocqhttp/aiocqhttp_platform_adapter.py` 见到 `Nodes` 就调 `call_api("send_group_forward_msg")`（私聊调 `send_private_forward_msg`），**所以群聊和私聊都支持，不需要 NapCat 开任何特殊功能**；旧的 `Image` 走 `call_api("send_group_message", {"file": "base64://..."})`，所以转发并不是 NapCat 专属能力。
+- 已实测：`Node` / `Nodes` 组件在 AstrBot v4.29.4 里存在（`astrbot/core/message/components.py` 的 `Node(content, **kwargs)`，它的 `to_dict()` 把 `Image|Record` 自动转成 `base64://`，注释写明这是为了「跨 bot 转发时 base64 更可靠」）；真正把 node 段发出去的是 `astrbot/core/platform/sources/aiocqhttp/aiocqhttp_message_event.py`：`send_message()` 里 `send_one_by_one = any(isinstance(seg, Node | Nodes | File) ...)`，node 段走 `bot.call_action("send_group_forward_msg", ...)`（私聊 `send_private_forward_msg`）——**所以群聊和私聊都支持，不需要 NapCat 开任何特殊功能**；普通 `Image` 走 `send_group_msg` + `file=base64://...`，所以转发并不是 NapCat 专属能力。AstrBot v4.16.0 / 4.21 / 4.22 / 4.25 / 4.27 / 4.29.4 逐个核对过，都有 node 转发。
 - 未实测（也测不了，我这里没有你的 QQ）：**转发到底比直接发图少被吞多少**。这取决于对方客户端版本、图片尺寸、账号权重，属于只能你自己在群里观察的东西。插件只保证两件事：开了 `forward` 就一定走卡片；卡片构造失败或平台不认 node 段（比如 Telegram）**自动退回直接发图**，不会整条消息消失。
 - 转发的真实好处是确定的：卡片里的图是内联 base64，**协议端不需要再去下载或读本地文件**，链路比 `file` 短；另外卡片里的图不会作为独立图片消息进入 QQ 的图片审核流程（它以聊天记录的附件形式存在）。至于最终能不能显示，QQ 说了算。
 
 代价也要知道：卡片要点开才看得到图，封面只显示前几条预览；有些客户端/老版本 QQ 对 node 支持不好（这时会看到退回的直接发图）。只对 OneBot 系协议端有效（`aiocqhttp` / `onebot` / `napcat`）。
+
+### 2.7 图片完整性与 Telegram（这次改动的核心）
+
+E站 的 hath CDN 经代理经常**少发几个百分点的字节**（实测过 334340/336858、121180/127640 这种），旧版会把这种半截图发出去，于是：
+
+- Telegram：`telegram.error.BadRequest: Image_process_failed`（`send_photo` 服务端重编码解不开）
+- NapCat/QQ：`[Highway] httpUpload Error uploading block at offset 0: HTTP Upload failed with code 921`（`retcode=1200`）
+
+现在的处理链路（`strict_image_integrity=true` 时）：
+
+1. 收到字节后先查容器：webp 的 RIFF 声明长度 vs 实际、JPEG 末尾必须有 `FFD9`、PNG 必须是 `IEND`+固定 CRC（允许尾部 0 填充）、GIF 末尾必须有 `0x3B`；再用 Pillow 真解一次（`verify()` + `load()`，AstrBot 自带 pillow）。
+2. 不完整 → **同一个 URL 严格重取一次**（`tolerant=False`），成功就正常发（日志 `第一次被切断（…），重取成功`）。
+3. 重取还不行 → 跳过这张、换下一张（日志 `图片不完整，跳过这张`），并在 `error_notice=true` 时告诉你失败原因。想退回旧行为就把 `strict_image_integrity` 设 `false`。
+4. 交给协议端之前还有一道同样的检查（`_pick_one` 末尾），保证任何环节产出的字节都是完整图片。
+
+Telegram 专属（自动判断平台名，QQ 完全不受影响）：`auto_webp_to_jpg` 把 webp 转成 jpg；`telegram_max_mb`（默认 0 = Telegram 的 9MB 上限）超了就用 Pillow 压（先降 quality 90/80/70/60，必要时按 0.8 缩尺寸，最多 4 轮），压不进就跳过。实测 14813KB 的 PNG 被压成 2089KB jpg 正常发出。
+
+> 说明：我能测的是「半截图不再被发出去、Telegram 不再收到 webp/超限图」。至于你那边 Telegram/QQ 还剩下多少失败，得看你的代理与账号，日志会直接给出跳过原因。
 
 ---
 
@@ -152,8 +170,35 @@ QQ 提示：几 MB 的原图在 QQ 上容易被吞或触发重新压缩，想稳
 | `涩图 language:chinese` | 追加 tag，只要汉化本 |
 | `涩图 socks solo_male` | 追加多个 tag |
 | `涩图 -furry` | 排除 tag（写 `-` 或写进设置里的 `exclude_tags` 都行） |
+| `涩图 artist:nullq 3` | **3 张**，而且仍只搜 `artist:nullq`（数量不会吃掉 tag） |
+| `涩图 solo_male nullq 1boy 2` | 4 个 tag 全保留 + 2 张（tag 之间是 AND） |
+| `涩图 "long legs" 2` | 一个带空格的 tag：`"long legs"` 会原样交给 E站当精确短语 |
 
 关键词只要**包含**就触发，所以「来张涩图谢谢」也会响应。消息里的网址不会被当成 tag。
+
+**tag 与数量的解析规则（一条公式讲清楚）**
+
+1. 先找到最早出现的关键词（`色图` / `涩图` / `涩涩`），关键词**前面和后面**的 token 都算参数：`3张涩图 solo_male` 里的 `3` 也认。
+2. 关键词之后**整段**扫描，取**最后一个「纯数量」token** 当张数：`x3`、`3`、`3张`、`3页`、`3连`、`3p` 都算；所以 `涩图 xxx xxx xxx xxx 5` = 4 个 tag（同名去重后 1 个）+ 5 张。
+3. 其余 token 全部当 tag，按 E站 语法原样拼进搜索串，最多 `MAX_TAG_TOKENS = 8` 个（再多基本搜不到东西）。tag 之间是 AND：`solo_male nullq 1boy` → `m:"males only$" solo_male nullq 1boy`。
+4. 带引号的部分不会被空格拆开：`m:"males only$"`、`language:"chinese$"`、`"long legs"` 都是一个 tag。不带引号的空格就是两个 tag（`涩图 long legs` → `long`、`legs`）。
+5. 会被丢掉的 token：1–3 位纯数字（当张数看，超过 `max_images` 会被截断）、纯符号、网址（`https://...`）、中文词（中文不是 E站 tag 写法）。**4 位以上的纯数字现在会被当 tag**（实测 `m:"males only$" 2020` = 240 本、`m:"males only$" 2010` = 30 本、`4k` = 7 本、`1080p` = 0 本；e站 的「Found about …」本身会漂），所以 `涩图 2020 2` 会搜 2020 这个 tag 而不是要 2020 张。**带引号的 token 一定当 tag** —— `涩图 "3p"` → `"3p"`（不加引号的 `3p`、`4p`、`100` 会被当张数）。
+6. 数量超过 `max_images` 会被截到 `max_images`；`涩图 10` 在默认 `max_images=3` 下只发 3 张。
+7. **tag 透传能不能出图取决于 E站 有没有这个 tag 组合**（实测，带 Cookie 登录态，`f_search` 的约数）：
+
+| 你写的 | 实际搜的 | 结果 |
+|---|---|---|
+| `涩图 socks 2` | `m:"males only$" socks` | 3,600 本 → 正常出图 |
+| `涩图 artist:nullq 3` | `m:"males only$" artist:nullq` | 124 本 → 正常出图（本数少，靠「随机 gid → 最新 1/4 → 最新一页」三级重试兜住） |
+| `涩图 femboy yaoi 2` | `m:"males only$" femboy yaoi` | 有结果 → 出图 |
+| `涩图 solo_male 2` | `m:"males only$" solo_male` | **0 本**（`solo_male` 单独有 2 本，但与 males only 交集为 0）→ 直接回「tag 组合在表站没有结果」 |
+| `涩图 fem solicat 2` | `m:"males only$" fem solicat` | 0 本（空格拆成 `fem` + `solicat`，两个都不存在） |
+| `涩图 "long legs" 2` | `m:"males only$" "long legs"` | 1 本 |
+| `涩图 xxxxxxnotatag` | `m:"males only$" xxxxxxnotatag` | 0 本 → 明确报错，不会改发随机图 |
+| `涩图 xxx xxx xxx xxx 3` | `m:"males only$" xxx`（重复 tag 自动去重） | 有结果（`xxx` 在 E站 是真实 tag，单独搜有 9,579 本） |
+
+   所以「加了 tag 就搜不到」通常不是插件坏了，而是那个组合真的没有东西。想确认就把 tag 单独贴进 E站 搜索框看本数。
+
 
 ### 3.1 分类过滤（配置项 `categories`）
 
@@ -187,13 +232,12 @@ E站 有 10 个分类，用配置项 `categories` 开关：**列表里保留哪�
 |---|---|
 | `/eh` | 自检：打印代理、Cookie、搜索串、画质/发送/取页方式、**启用的分类与 `f_cats` 排除掩码**、tag 命中总数、首屏各行的分类、一次真实取图的 gid/页码/尺寸/体积/耗时 + 分类校验、去重记录数、临时目录 |
 | `/ehclear` | 清空「已发过的画廊」记录与缓存 |
-| `/ehclear` | 清空「已发过的画廊」记录与缓存 |
 
 第一次装好请先 `/eh`，它会把代理、Cookie、tag 三个问题一次性暴露出来。
 
 ---
 
-## 5. 配置项（`_conf_schema.json`，共 33 项）
+## 5. 配置项（`_conf_schema.json`，共 36 项）
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -212,6 +256,9 @@ E站 有 10 个分类，用配置项 `categories` 开关：**列表里保留哪�
 | `image_transfer` | `file` | `file` 临时文件 / `base64` 不落盘。走 NapCat 时 AstrBot 反正会转成 `base64://`，两者几乎等价（详见 2.4） |
 | `image_format` | `auto` | **发前的格式处理**：`auto` 原样（E站 多为 webp）/ `jpg` 转 JPEG（QQ 最通用）/ `png` 转 PNG（照片会胖几倍，别用）。gif 永不转 |
 | `file_name_mode` | `camera` | **临时图片的文件名**：`camera` 随机相机名 `IMG_20261202_093726_e4ef.jpg` / `hex` 16 位随机十六进制 / `keep` 旧的 `eh_<gid>_<page>`（调试用）。详见 2.5 |
+| `strict_image_integrity` | `true` | **发送前检查图片是否完整**。流被切断时先自动重取一次；仍不完整就跳过这张换下一张，而不是把半截图发出去（半截图在 Telegram 报 `Image_process_failed`、在 NapCat 报 `Highway ... code 921`）。改成 `false` 才恢复「残缺也照发」 |
+| `auto_webp_to_jpg` | `true` | **只对 Telegram 生效**：webp 自动转 jpg。Telegram 的 `send_photo` 服务端重编码，webp 常常直接失败；QQ 不受影响（照原样发） |
+| `telegram_max_mb` | `0` | **只对 Telegram 生效**：超过这个体积就用 Pillow 压（先降质量再缩尺寸）。`0` = 用 Telegram 的 9MB 硬上限。压不进就跳过这张 |
 | `send_mode` | `image` | **`image` 直接发图片 / `forward` 伪造合并转发**（聊天记录卡片，抗吞，详见 2.6）。`forward` 失败或平台不认会自动退回 `image` |
 | `forward_name` | `图集` | 卡片显示的名字（「来自 图集 的聊天记录」），随便伪装 |
 | `forward_uin` | 空 | 卡片显示的 QQ 号；留空 = 机器人自己号最稳 |
@@ -221,13 +268,13 @@ E站 有 10 个分类，用配置项 `categories` 开关：**列表里保留哪�
 | `max_file_mb` | `0` | 单张体积上限，`0` = 不限（内部硬上限 40MB） |
 | `exclude_tags` | `[]` | 排除 tag，写的时候不用带负号 |
 | `send_caption` | `false` | 附带「标题 · 第 N/M 页 · gid」文本（标题可能含日文本名） |
-| `dedup` | `true` | 记住已发过的 gid，存 `data/plugin_data/astrbot_plugin_eh_setu/seen_ids.json`，上限 4000 |
+| `dedup` | `true` | 记住已发过的 gid，存 `data/plugin_data/astrbot_plugin_eh_setu/seen_ids.json`，上限 4000。**小池子自动放开**：tag 命中总数 ≤100（或 ≤ 张数×20）时本次不看去重记录，否则 `m:"males only$" 2010`（30 本）这种问几次就再也取不到图 |
 | `content_guard` | `true` | 只拦 `child/loli/shota/incest` 等违法题材 tag（与尺度无关），用户透传的 tag 也会被拦 |
 | `stop_event` | `true` | 命中后阻止其他插件对同一条消息响应 |
 | `error_notice` | `true` | 失败时发一条 `⚠️` 提示而不是沉默 |
 | `max_attempts` | `8` | 换画廊重试次数（表站已删、无页链接、体积过小都会换） |
 | `request_timeout` | `30` | 单请求超时（秒） |
-| `api_min_interval_ms` | `300` | 请求最小间隔；E站 有自动 DoS 防护，别太激进 |
+| `api_min_interval_ms` | `500` | 请求最小间隔；低于 400 会被插件抬到 400（实测连发会被 E站 DoS 防护节流，表现为「HTTP 200 但那一页 0 行」） |
 | `gid_max` | `0` | 随机 gid 上限，`0` = 自动取最新一本的 gid（实测约 437 万） |
 | `temp_ttl_minutes` | `30` | 临时图片兜底清理时间（正常由 AstrBot 发送后删除） |
 
@@ -242,16 +289,22 @@ E站 有 10 个分类，用配置项 `categories` 开关：**列表里保留哪�
 | `getaddrinfo failed` | 用了 `socks5://`，本机 DNS 解析不了该域名 → 换 `socks5h://` |
 | `ModuleNotFoundError: aiohttp_socks` | 用 socks 代理需要 `pip install "aiohttp-socks>=0.11.0"`；或改用 `http://` 代理 |
 | 面板装依赖报 `PipInstallError: Installation failed with error code 1` | ①版本约束写错（`aiohttp-socks` 最高 `0.12.0`）②`externally-managed-environment` → 设置里 `pip_install_arg` 填 `--break-system-packages` ③索引连不上 → 改 `pypi_index_url` 或在 `pip_install_arg` 加 `--proxy` |
-| 一直 `⚠️ E站取图失败：候选画廊都被 dedup 跳过了` | `dedup` 记满了小范围 tag；`/ehclear` 清空，或加宽 `base_tags` |
+| 一直 `⚠️ E站取图失败：候选画廊都被 dedup 跳过了` | 大 tag 才走去重（总数 ≤100 或 ≤张数×20 会自动放开）；仍出现就 `/ehclear` 清空记录，或加宽 `base_tags` |
 | 收到的图很小/是文字页 | 提高 `min_image_kb`（例如 80） |
 | 群里收到黑图或收不到图 | 原图太大被 QQ 吞：`image_mode=resample`，或给 `max_file_mb` 设上限 |
 | 图能收到但要下载才能看 / 某些客户端显示成空白 | 多半是 webp：把 `image_format` 改成 `jpg` 再试（详见 2.4） |
-| 日志一直出现 `图片流被提前切断` | hath CDN 经代理常少发 3-5% 字节，属正常，插件会按已收到的部分发送；开了 `image_format=jpg` 时它还会严格重取一次，仍失败就退回原格式（图不会丢） |
+| 日志出现 `第一次被切断（…），重取成功` | **正常**：hath CDN 经代理常少发 3-5% 字节，插件检测到容器不完整后自动严格重取一次，成功就用完整图 |
+| 日志出现 `图片不完整，跳过这张：…` 并换了一张 | 同一张图两次都被切断；默认 `strict_image_integrity=true` 宁可不发也不发半截图。想照发就把它设 `false`（不推荐） |
+| Telegram 报 `telegram.error.BadRequest: Image_process_failed` | Telegram 的 `send_photo` 会在服务端重编码，**webp 和半截图都会导致这个错**。默认已自动处理：webp→jpg（`auto_webp_to_jpg`）、超 9MB 自动压（`telegram_max_mb`）、截断图直接跳过。仍失败就 `/eh` 看那张图的体积 |
+| NapCat/QQ 报 `[Highway] httpUpload Error uploading block at offset 0: HTTP Upload failed with code 921`（`retcode=1200`） | QQ 的图床上传被拒：半截图、体积过大或被风控都会这样。插件这边已保证「不再发半截图」；若仍出现，试 `image_mode=resample`、`image_format=jpg`、`max_file_mb=8`，并给 `api_min_interval_ms` 留 500 以上 |
+| 换了 Telegram 后「一次只收到一两张」 | 超限的图会被跳过（日志有 `Telegram 体积适配` 或跳过原因）。可把 `telegram_max_mb` 调到 8 让压缩更狠，或用 `image_mode=resample` |
 | 想按画廊号对账 / 担心文件名被审查 | 默认已是随机相机名（见 2.5）；调试要旧名字才把 `file_name_mode` 改 `keep`。真正更容易触发审查的是图片本身和 `send_caption=true` 的标题文本，文件名是次要因素 |
 | 收不到图但日志说发送成功 | NapCat 与 AstrBot 不同机 → `image_transfer=base64` |
 | `site=exhentai` 全部失败 | Cookie 没填或已失效（里站匿名一律 302 空页） |
 | 首次取图很慢（十几秒） | 随机取样撞上空画廊会换本，正常；想快就 `page_pick=first`、`min_image_kb=0`、`max_attempts` 调小 |
 | 被 E站 拦（DoS-Guard / Auto-Moderation） | 提高 `api_min_interval_ms`（例如 800），降低 `max_images` |
+| 日志「tag「…」在这一页没有命中」但 E站 网页搜同样的 tag 有结果 | 是被节流了（间隔太小、或短时间请求太多）。插件已把间隔下限抬到 400ms；还出现就把 `api_min_interval_ms` 调到 800–1200 |
+| 回「⚠️ E站取图失败：tag 组合在表站没有结果：…」 | 那个 tag 组合在 E站 真的没有东西（不是 bug）。把 tag 单独贴进 E站 搜索框确认本数；注意空格会被拆成两个 tag |
 | 只开了某个分类却一直「没有结果」 | 该分类在本 tag 下本数极少或为 0（实测 `m:"males only$"` 下 Cosplay 90 本、Asian Porn 0 本）。先 `/eh` 看「总数」和「首屏分类」，再加宽分类或换 `base_tags` |
 | 分类写了中文名没生效 | 名字认不认看日志里的 warning；可用 `doujinshi/manga/artistcg/gamecg/image_set/cosplay/asian_porn/non_h/western/misc`，中文名与带空格写法也支持 |
 
