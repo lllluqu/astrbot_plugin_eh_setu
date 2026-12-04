@@ -111,6 +111,28 @@
     "obvious_hint": true,
     "hint": "实测：E站 的 #img 大多是 webp（缩放图 7/8、原图 6/8），插件原样发送、AstrBot 不转格式、NapCat 按文件头识别 webp。若群里出现黑图/空白/要下载才能看，改成 jpg（透明会铺白底）。gif 永不转换，免得丢动画。缺 Pillow 或图被切断到解不开时自动退回原格式。"
   },
+  "auto_webp_to_jpg": {
+    "description": "Telegram 上自动把 webp 转成 jpg",
+    "type": "bool",
+    "default": true,
+    "obvious_hint": true,
+    "hint": "只在 image_format=auto 时生效，且只作用于 Telegram 平台。原因：AstrBot 的 Telegram 适配器对图片走 send_photo，由 Telegram 服务端重新编码，webp（尤其带动画的 webp）经常直接返回 BadRequest: Image_process_failed。关掉它就把 webp 原样交给 Telegram，报错概率高。QQ 端要统一成 jpg 请直接把上面的 image_format 设成 jpg。"
+  },
+  "strict_image_integrity": {
+    "description": "发送前检查图片是否完整",
+    "type": "bool",
+    "default": true,
+    "obvious_hint": true,
+    "hint": "E站 CDN 经代理时常见只发一半（ClientPayloadError: 只收到 N/M 字节）。半截 webp 在 Telegram 会变成 BadRequest: Image_process_failed，在 NapCat/QQ 会变成 [Highway] httpUpload ... code 921 —— 就是你看到的那两个错。开启后插件会：先按容器/结束标记判截断（RIFF 长度、JPEG 的 FFD9、PNG 的 IEND、GIF 的 0x3B），再用 Pillow 真解一次；不完整就同一 URL 严格重取一次，仍不完整就跳过这张换下一页（不会再把半截图发出去）。关掉它 = 旧行为：警告一句然后照发。"
+  },
+  "telegram_max_mb": {
+    "description": "Telegram 单图体积上限(MB)",
+    "type": "int",
+    "default": 0,
+    "slider": [0, 10],
+    "obvious_hint": true,
+    "hint": "0 = 用 9MB（Telegram send_photo 硬上限 10MB）。超过时插件先用 Pillow 压（质量 90/80/70/60，必要时缩尺寸）转成 jpg；压不下就跳过这张换下一页，避免又吃到一个 Image_process_failed。只在 Telegram 平台生效。"
+  },
   "send_mode": {
     "description": "发送方式",
     "type": "string",
@@ -203,9 +225,9 @@
   "api_min_interval_ms": {
     "description": "请求最小间隔（毫秒）",
     "type": "int",
-    "default": 300,
+    "default": 500,
     "slider": { "min": 0, "max": 5000 },
-    "hint": "实测连发 12 次搜索（约 8.6 秒）不会被拦，但 E站 有自动 DoS 防护，别设 0 太激进。0 = 不限。"
+    "hint": "两次 E站 请求之间至少隔这么久。实测把间隔设成 0 连打几发会被 DoS 防护节流：HTTP 仍然 200 但那一页 0 行，看起来像「tag 没有结果」。插件对低于 400ms 的设置会自动抬到 400ms 并在日志里提醒。0 也等于 400ms。"
   },
   "gid_max": {
     "description": "随机 gid 上限（0=自动）",
