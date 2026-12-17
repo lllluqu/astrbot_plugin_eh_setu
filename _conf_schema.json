@@ -1,4 +1,13 @@
 {
+  "source": {
+    "description": "数据源",
+    "type": "string",
+    "default": "e-hentai",
+    "options": ["e-hentai", "hentaizap"],
+    "labels": ["E站 e-hentai / exhentai（原行为）", "hentaizap（E站 镜像，匿名免 Cookie）"],
+    "obvious_hint": true,
+    "hint": "e-hentai = 原行为（表站/里站，site/cookie/image_mode/gid_max 生效）。hentaizap = 镜像站 hentaizap.com：匿名无需 Cookie、无 Cloudflare 防护、整图直链（实测 <CDN>/<页码>.webp）；此时 site/cookie/image_mode/gid_max 不生效。hz 的 tag 词表是 E站 的子集且拼写不同（solo-male→sole-male、male-only→males-only，插件自动转换）。hz 搜索规则（v2）：base tag 原形 + 用户词逗号拼成搜索键（如 m:\"males only$\",mazjojo），hz 引擎按 画师/标题/tag 宽松匹配、不再逐本严格校验；artist:/group: 前缀去掉后并入搜索词，language: 走语言过滤，rating:/posted:/filesize: 等元标签丢弃。"
+  },
   "site": {
     "description": "站点",
     "type": "string",
