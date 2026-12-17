@@ -156,6 +156,18 @@ Telegram 专属（自动判断平台名，QQ 完全不受影响）：`auto_webp_
 
 > 说明：我能测的是「半截图不再被发出去、Telegram 不再收到 webp/超限图」。至于你那边 Telegram/QQ 还剩下多少失败，得看你的代理与账号，日志会直接给出跳过原因。
 
+### 2.8 数据源：hentaizap（镜像站，免 Cookie）
+
+E站 的 Cloudflare 防护或代理不稳时，可以把数据源切到镜像/索引站 **hentaizap.com**（配置项 `source=hentaizap`）：
+
+- **无需 Cookie、无 Cloudflare**：完全匿名，没有 DoS-Guard 页，请求间隔可以压得很低。
+- **整图直链**：画廊页给出图片基址（`data-reader-image-base`），整图 = `<基址>/<页码>.webp`（实测为 webp；jpg/png/gif 依次兜底），比 搜索页→画廊页→/s/ 页 的三段流程少两次请求。
+- **tag 词表差异**：hz 的 tag 是 E站 的子集且拼写不同——`solo-male` 写作 `sole-male`、`male-only` 写作 `males-only`，插件自动转换常见拼写；tag 真不存在时明确报错（不改发随机图）。
+- **搜索规则（v2）**：搜索键 = base tag 原形 + 用户词用逗号拼接，例如 `涩图 mazjojo` → `m:"males only$",mazjojo`、`涩图 big muscle homri` → `m:"males only$",big,muscle,homri`。hz 的搜索引擎按 画师/标题/tag 宽松匹配（逗号与空格等价），结果本身已经够准，因此插件不再逐本严格校验——`涩图 homri` 这类裸画师名也能直接出图。`artist:` / `group:` 前缀会被去掉并并入搜索词；`language:` 走语言过滤；`rating:` / `posted:` / `filesize:` 等元标签 hz 不认、直接丢弃。
+- **分类**：hz 卡片的分类角标走同一套 `categories` 开关（词表同 3.1）。
+- hz 模式下 `site` / `cookie` / `image_mode` / `gid_max` 不生效（整图恒为原图页）。去重记录与 E站 共用一个 `seen_ids.json`，hz 条目带 `hz:` 前缀。
+- 诊断：`/eh` 在 hz 模式下输出 tag 计划、命中总数、页深，并试取一张。
+
 ---
 
 ## 3. 触发写法
@@ -237,10 +249,11 @@ E站 有 10 个分类，用配置项 `categories` 开关：**列表里保留哪�
 
 ---
 
-## 5. 配置项（`_conf_schema.json`，共 36 项）
+## 5. 配置项（`_conf_schema.json`，共 37 项）
 
 | 键 | 默认 | 说明 |
 |---|---|---|
+| `source` | `e-hentai` | **数据源**：`e-hentai` 原行为（表站/里站）/ `hentaizap` 镜像站（匿名免 Cookie，详见 2.8）。hz 模式下 `site`/`cookie`/`image_mode`/`gid_max` 不生效 |
 | `site` | `e-hentai` | `e-hentai` 表站 / `exhentai` 里站（里站必须 Cookie） |
 | `cookie` | 空 | 浏览器 Cookie 整串，`secret` 字段，不进日志 |
 | `proxy_url` | `http://127.0.0.1:7890` | `http://`、`socks5h://`、`socks5://`、`socks4://`，留空直连 |
@@ -307,6 +320,9 @@ E站 有 10 个分类，用配置项 `categories` 开关：**列表里保留哪�
 | 回「⚠️ E站取图失败：tag 组合在表站没有结果：…」 | 那个 tag 组合在 E站 真的没有东西（不是 bug）。把 tag 单独贴进 E站 搜索框确认本数；注意空格会被拆成两个 tag |
 | 只开了某个分类却一直「没有结果」 | 该分类在本 tag 下本数极少或为 0（实测 `m:"males only$"` 下 Cosplay 90 本、Asian Porn 0 本）。先 `/eh` 看「总数」和「首屏分类」，再加宽分类或换 `base_tags` |
 | 分类写了中文名没生效 | 名字认不认看日志里的 warning；可用 `doujinshi/manga/artistcg/gamecg/image_set/cosplay/asian_porn/non_h/western/misc`，中文名与带空格写法也支持 |
+| `source=hentaizap` 搜不到某个词 | hz 词表是 E站 子集且拼写不同（`solo-male`→`sole-male`、`male-only`→`males-only`，常见拼写插件会自动转）。把词贴进 hz 搜索框确认；确实没有就换词或改回 `source=e-hentai` |
+| `source=hentaizap` 回「在 hentaizap 上没有结果」 | 那个 tag 组合在 hz 真的没有东西（不是 bug）。加宽 tag 或改回 E站 数据源 |
+| `source=hentaizap` 回「候选画廊都被校验或 dedup 拦下了」 | 搜索有命中，但候选都被分类开关 / 排除词 / 去重拦下。`/eh` 看启用的分类，`/ehclear` 清空去重记录后再试 |
 
 ---
 
@@ -321,6 +337,7 @@ E站 有 10 个分类，用配置项 `categories` 开关：**列表里保留哪�
 7. **hath CDN 经常少发几个百分比的字节。** 实测经代理下载时，约一半的图会出现 `ContentLengthError`（例如 123476 字节只收到 118260）。插件不会因此反复重试整本画廊，而是保住已收到的部分（≥90% 或 ≥32KB）直接发送并在日志里 `[warn] 图片流被提前切断`；若是原图模式还会自动退回匿名缩放图再试一次。日志里出现这条 warn 是正常现象，不是配置错误。
 8. **分类过滤走 `f_cats` 掩码，不走 tag。** 搜索 URL 加 `&f_cats=<被排除分类的位值之和>`，掩码是「排除」语义（只留 Doujinshi → `1021`；只留 Western → `511`；只留 Misc → `1022`；`1023` 与 ≥2046 会被服务器忽略 = 不过滤）。实测 `tag` 写法 `category:doujinshi` 搜不到任何东西。除此之外，插件还会读每行的 `cn ctN` 分类标记本地校验一次、并用列表页的 `Category:` 兜底一次，防止服务端漏网。
 9. **稀疏分类会升级取样策略。** `&next=<gid>` 的语义是「取 gid 小于游标的最近 25 本命中」，所以本数少的分类（Cosplay 在本 tag 下只有 90 本）在低位 gid 处整页为空（实测 `cursor=1000059` → 0 行）。插件按「随机 gid → 最新 1/4 的 gid → 该分类最新一页（不带 `&next`）」三级重试，最多三次；Asian Porn 与 `male:males only` 组合实测为 0 本，这种组合会直接报「没有结果」而不是空回复。
+10. **hentaizap 镜像数据源。** hz 是 E站 的镜像/索引站：画廊页的 `data-reader-image-base` 给出图片基址，整图 = `<基址>/<页码>.webp`（实测）；搜索页与分类页是同一套卡片网格。搜索键 = base tag 原形 + 用户词逗号拼接（如 `m:"males only$",mazjojo`），hz 引擎按 画师/标题/tag 宽松匹配，结果本身够准，插件不再逐本严格校验（v2：去掉了 v1.9.1 那套实体组 AND 校验——它正是把 `涩图 homri` 整批误杀的元凶，homri 在 Artists 组而不在 Tags）。`artist:`/`group:` 前缀去掉后并入搜索词；`language:` 走语言过滤；`rating:`/`posted:`/`filesize:` 等元标签丢弃。搜索页分页链接是 `&amp;page=N`（HTML 实体），解析正则已兼容。去重记录带 `hz:` 前缀，与 E站 共用一个 `seen_ids.json`。hz 无 Cookie、无 Cloudflare、无 DoS-Guard，复用同一套会话/代理/节流/完整性校验代码。
 
 ---
 
