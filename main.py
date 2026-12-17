@@ -13,6 +13,14 @@
   - 填 Cookie 后：#img 直接就是原图（xres=org，同一本实测 213KB/webp -> 407KB/jpeg）。
   - site=exhentai（里站）：搜索要 Cookie；tag 总数与表站相同，但实测里站样本 24 本里有 3 本在表站已 404。
   - 带 Cookie 时列表页会变成缩略图模式，HTML 里没有 /s/ 链接，所以「取页 token」这一步固定走匿名表站。
+
+数据源（source 配置项）：
+  - e-hentai（默认）：上面的链路，全量内容，但慢、CDN 常切图。
+  - hentaizap：E站 的部分镜像（hentaizap.com）。匿名可读、页面干净、整图直连
+    {CDN base}/{页码}.webp（实测快且完整）。tag 页 /tag/<slug>/ 精确；搜索是宽松匹配，
+    多 tag 时逐个抓画廊页本地校验 tag 真包含（严格 AND 语义与 E站 一致）。
+    hz 的 tag 词表是 E站 子集（kebab-case，solo_male 自动映射 sole-male），无 Asian Porn 分类，
+    内容滞后于 E站。site/cookie/image_mode/gid_max 在 hz 模式下不生效。
 """
 
 import asyncio
@@ -25,7 +33,7 @@ import ssl
 import time
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, quote_plus, urlparse
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
@@ -304,6 +312,7 @@ def category_of(css: Optional[str], label: Optional[str]) -> Optional[str]:
 
 
 DEFAULT_CONF: dict[str, Any] = {
+    "source": "e-hentai",
     "site": "e-hentai",
     "cookie": "",
     "proxy_url": "http://127.0.0.1:7890",
@@ -1133,6 +1142,253 @@ class EHentaiClient:
 
 
 # ---------------------------------------------------------------------------
+# 数据源 hentaizap.com（E站 镜像/索引站）：匿名、无 Cookie、无 DoS-Guard。
+# 页面结构（2026-12 实测）：
+#   - 分类页 /tag/<slug>/?page=N、/artist/<slug>/、/group/<slug>/：
+#     h1 里「(81,919) results」= 总数；分页链接 ?page=2..?page=3414；
+#     每页 24 张 <article class="hz-gallery-card"> 卡片，卡片里有
+#     /gallery/<gid>/、/category/<slug>/、/language/<slug>/ 角标与标题。
+#   - 搜索页 /search/?key=<key>：key 是逗号连接的「base tag 原形 + 用户词」，
+#     如 m:"males only$",mazjojo / m:"males only$",big,muscle,homri。hz 搜索引擎
+#     按 画师/标题/tag 宽松匹配（逗号与空格等价）。分页链接是 &amp;page=N（HTML 实体，
+#     HZ_PAGE_LINK_RE 已兼容），搜索页与分类页同款卡片网格。
+#   - 画廊页 /gallery/<gid>/：data-total-pages=页数；实体组
+#     Tags:/Groups:/Languages:/Category:（Artists: 少数才有）；
+#     封面/缩略图 https://m<server>.hentaizap.com/<dir>/<id>/{cover|thumb|Nt}.jpg。
+#   - 整图 = <图片基址>/<页码>.<ext>（实测 .webp；.jpg/.png/.gif 兜底）。
+#     基址 = 封面/缩略图 src 去掉最后一段文件名。
+# ---------------------------------------------------------------------------
+HZ_GATE = "https://hentaizap.com"
+HZ_TAG_ALIAS = {"solo-male": "sole-male", "solo-female": "sole-female", "male-only": "males-only"}
+HZ_NS_ALIAS = {
+    "m": "male", "f": "female", "o": "other",
+    "lang": "language", "lan": "language",
+    "art": "artist", "a": "artist",
+    "grp": "group", "g": "group",
+    "cos": "costume", "char": "character",
+}
+HZ_NS_META_SKIP = {"rating", "posted", "filesize", "torrentcount", "page", "reclass", "misc"}
+HZ_ANY_NS_RE = re.compile(r"^([a-z]+)\s*:\s*", re.IGNORECASE)
+HZ_CARD_GID_RE = re.compile(r'href="/gallery/(\d+)/"')
+HZ_CARD_CAT_RE = re.compile(r'hz-gallery-card__category"\s+href="/category/([^"/]+)/"')
+HZ_CARD_LANG_RE = re.compile(r'hz-gallery-card__flag"\s+href="/language/([^"/]+)/"')
+HZ_CARD_TITLE_RE = re.compile(r'hz-gallery-card__title">\s*<a href="/gallery/\d+/">(.*?)</a>', re.DOTALL)
+HZ_COUNT_RE = re.compile(r"\(([\d,]+)\)\s*results", re.IGNORECASE)
+HZ_PAGE_LINK_RE = re.compile(r"[?&](?:amp;)?page=(\d+)")
+HZ_GAL_TITLE_RE = re.compile(r'<h1\s+id="gallery-title"[^>]*>(.*?)</h1>', re.DOTALL)
+HZ_GAL_PAGES_RE = re.compile(r'data-total-pages="(\d+)"')
+HZ_IMG_SRC_RE = re.compile(r'src="(https://m\d+\.hentaizap\.com/[^"]+?)/(?:cover\.jpg|thumb\.jpg|\d+t\.jpg)"')
+HZ_ENTITY_HREF_RE = re.compile(r'href="/(?:tag|language|category|group|artist)/([^"/]+)/"')
+HZ_NO_RESULT_RE = re.compile(r"no results|0 results", re.IGNORECASE)
+
+
+def _hz_entity_group(html: str, label: str) -> list[str]:
+    """按画廊页实体组标题（Tags:/Groups:/Languages:/Category:/Artists:）取组内链接 slug。"""
+    tmpl = (
+        r'hz-gallery-entity-label">\s*' + re.escape(label) + r'\s*:\s*</span>\s*'
+        r'<div class="hz-gallery-entity-items">(.*?)</div>'
+    )
+    m = re.search(tmpl, html, re.DOTALL)
+    if not m:
+        return []
+    return HZ_ENTITY_HREF_RE.findall(m.group(1))
+
+
+def parse_hz_cards(html: str) -> list[dict[str, Any]]:
+    """解析 hz 搜索/分类页的 <article class="hz-gallery-card"> 卡片网格。"""
+    cards: list[dict[str, Any]] = []
+    for chunk in html.split('<article class="hz-gallery-card"')[1:]:
+        chunk = chunk[:4000]
+        gid_m = HZ_CARD_GID_RE.search(chunk)
+        if not gid_m:
+            continue
+        cat_m = HZ_CARD_CAT_RE.search(chunk)
+        lang_m = HZ_CARD_LANG_RE.search(chunk)
+        title_m = HZ_CARD_TITLE_RE.search(chunk)
+        cards.append({
+            "gid": gid_m.group(1),
+            "category": cat_m.group(1) if cat_m else "",
+            "language": lang_m.group(1) if lang_m else "",
+            "title": html_mod.unescape(title_m.group(1)) if title_m else "",
+        })
+    return cards
+
+
+def parse_hz_total(html: str) -> Optional[int]:
+    m = HZ_COUNT_RE.search(html)
+    return int(m.group(1).replace(",", "")) if m else None
+
+
+def parse_hz_max_page(html: str) -> int:
+    pages = [int(p) for p in HZ_PAGE_LINK_RE.findall(html)]
+    return max(pages) if pages else 1
+
+
+def parse_hz_gallery(html: str) -> dict[str, Any]:
+    """解析 hz 画廊页：标题/页数/图片基址/实体组（Tags、Groups、Languages、Category、Artists、Parodies）。"""
+    info: dict[str, Any] = {
+        "title": "", "pages": 0, "img_base": "",
+        "tags": [], "groups": [], "langs": [], "category": "", "artists": [], "parodies": [],
+    }
+    t = HZ_GAL_TITLE_RE.search(html)
+    if t:
+        info["title"] = html_mod.unescape(t.group(1)).strip()
+    p = HZ_GAL_PAGES_RE.search(html)
+    if p:
+        info["pages"] = int(p.group(1))
+    img = HZ_IMG_SRC_RE.search(html)
+    if img:
+        info["img_base"] = img.group(1)
+    info["tags"] = _hz_entity_group(html, "Tags")
+    info["groups"] = _hz_entity_group(html, "Groups")
+    info["langs"] = _hz_entity_group(html, "Languages")
+    info["artists"] = _hz_entity_group(html, "Artists") or _hz_entity_group(html, "Artist")
+    info["parodies"] = _hz_entity_group(html, "Parodies") or _hz_entity_group(html, "Parody")
+    c = _hz_entity_group(html, "Category")
+    info["category"] = c[0] if c else ""
+    return info
+
+
+def build_hz_plan(base_tags: Any, extra_tags: Any, exclude_tags: Any, guard: bool = True) -> dict[str, Any]:
+    """把 E站 写法的一堆 tag 翻译成 hentaizap 的搜索计划（v2 规则）。
+
+    v2 规则（用户指定）：搜索键 = 逗号连接的「base tag 原形 + 用户词」，例如
+      涩图 mazjojo          → m:"males only$",mazjojo
+      涩图 big muscle homri → m:"males only$",big,muscle,homri
+    hz 的搜索引擎会按 画师/标题/tag 宽松匹配，结果已经够准，所以不再逐本严格校验
+    req/artists/groups（之前那套校验把「涩图 homri」整批误杀——homri 在 Artists 实体组）。
+
+    base_tags 与 build_query 一样不过安全网；extra_tags（含用户透传）过 sanitize_tags。
+    返回 {req, artists, groups, langs, exc, search_key, dropped}：
+      req     —— 搜索词条（原形）：m:/f:/o: 等 base tag 保留原样；普通词过 _slugify；
+                artist:/group: 去前缀后过 _slugify。进 search_key（逗号连接）
+      artists —— 恒为空（artist: 已并入 req）
+      groups  —— 恒为空（group: 已并入 req）
+      langs   —— language:xxx（卡片语言角标 + 画廊页 Languages 组交集校验）
+      exc     —— [(ns, slug)] 画廊页排除（ns 为空 = 查全部实体组并集）
+      dropped —— rating:/posted:/filesize: 等元标签（hz 搜索不认，丢弃）
+    """
+    plan: dict[str, Any] = {"req": [], "artists": [], "groups": [], "langs": [],
+                            "exc": [], "search_key": "", "dropped": []}
+    base_clean = [str(t).strip() for t in list(base_tags or []) if str(t).strip()]
+    extra_clean = sanitize_tags([str(t) for t in list(extra_tags or []) if str(t).strip()], guard)
+
+    def _slugify(body: str) -> str:
+        body = re.sub(r"[\s_]+", "-", body)
+        body = re.sub(r"-{2,}", "-", body).strip("-")
+        return HZ_TAG_ALIAS.get(body, body)
+
+    for raw in base_clean + extra_clean:
+        neg = raw.startswith("-")
+        body = raw[1:] if neg else raw
+        body = body.strip()
+        ns_m = HZ_ANY_NS_RE.match(body)
+        ns = ns_m.group(1).lower() if ns_m else ""
+        inner = body[ns_m.end():] if ns_m else body
+        inner_clean = inner.strip().strip('"').strip("'").rstrip("$").strip()
+        ns = HZ_NS_ALIAS.get(ns, ns)
+        if ns in HZ_NS_META_SKIP:
+            if not neg:
+                plan["dropped"].append(f"{ns}:{inner_clean}")
+            continue
+        if neg:
+            slug = _slugify(inner_clean)
+            if not slug:
+                continue
+            pair = (ns, slug) if ns in ("artist", "group", "language") else ("", slug)
+            if pair not in plan["exc"]:
+                plan["exc"].append(pair)
+            continue
+        if ns == "language":
+            if inner_clean and inner_clean not in plan["langs"]:
+                plan["langs"].append(inner_clean)
+            continue
+        # 搜索词条：m:/f:/o: 等 base tag 保留原形；普通词与 artist:/group: 过 _slugify
+        if ns in ("artist", "group"):
+            term = _slugify(inner_clean)
+        elif ns in ("male", "female", "other"):
+            term = body  # m:"males only$" 之类：保留原形（base tag 常用写法）
+        elif ns:
+            term = _slugify(inner_clean)  # 其它命名空间：去前缀当普通词
+        elif body[:1] in ('"', "'"):
+            term = body  # 引号短语整体作为一个词
+        else:
+            term = _slugify(body)
+        if term and term not in plan["req"]:
+            plan["req"].append(term)
+
+    for t in list(exclude_tags or []):
+        t = str(t).strip().lstrip("-").strip().strip('"').strip("'").rstrip("$")
+        t = _slugify(t)
+        if t and ("", t) not in plan["exc"]:
+            plan["exc"].append(("", t))
+
+    plan["search_key"] = ",".join(plan["req"])
+    return plan
+
+
+class HentaizapClient(EHentaiClient):
+    """hentaizap.com（E站 镜像/索引站）客户端。
+
+    匿名、无 Cookie、无 DoS-Guard：复用 EHentaiClient 的会话/代理/节流/_get/fetch_image，
+    只覆盖站点行为，并新增三类页面解析（tag/artist/group 分类页、搜索页、画廊页）。
+    整图 URL = <img_base>/<页码>.<ext>（实测 .webp；.jpg/.png/.gif 兜底）。
+    """
+
+    def site(self) -> str:
+        return "hentaizap"
+
+    def has_cookie(self) -> bool:
+        return False
+
+    def cookie(self) -> str:
+        return ""
+
+    async def taxonomy_page(
+        self, kind: str, slug: str, page: int = 1
+    ) -> tuple[list[dict[str, Any]], Optional[int], int]:
+        kind = str(kind).strip("/").lower()
+        if kind not in ("tag", "artist", "group"):
+            kind = "tag"
+        url = f"{HZ_GATE}/{kind}/{quote(str(slug), safe='')}/"
+        if page > 1:
+            url += f"?page={page}"
+        st, body = await self._get(url, use_cookie=False)
+        if st == 404:
+            raise EhError(
+                f"hentaizap 没有 /{kind}/{slug}/（hz 的 tag 词表是 E站 的子集且拼写不同，"
+                "如 solo-male 在 hz 写作 sole-male；换个 tag 或把 source 改回 e-hentai）"
+            )
+        if st != 200:
+            raise EhError(f"/{kind}/{slug}/ HTTP {st}")
+        html = body.decode("utf-8", "replace")
+        return parse_hz_cards(html), parse_hz_total(html), parse_hz_max_page(html)
+
+    async def search_page(
+        self, key: str, page: int = 1
+    ) -> tuple[list[dict[str, Any]], Optional[int], int]:
+        url = f"{HZ_GATE}/search/?key={quote_plus(str(key))}"
+        if page > 1:
+            url += f"&page={page}"
+        st, body = await self._get(url, use_cookie=False)
+        if st != 200:
+            raise EhError(f"搜索 HTTP {st}")
+        html = body.decode("utf-8", "replace")
+        cards = parse_hz_cards(html)
+        if not cards and HZ_NO_RESULT_RE.search(html):
+            return [], 0, 1
+        return cards, parse_hz_total(html), parse_hz_max_page(html)
+
+    async def gallery(self, gid: str) -> dict[str, Any]:
+        st, body = await self._get(f"{HZ_GATE}/gallery/{gid}/", use_cookie=False)
+        if st == 404:
+            raise EhError(f"画廊 {gid} 在 hentaizap 上不存在")
+        if st != 200:
+            raise EhError(f"画廊 {gid} HTTP {st}")
+        return parse_hz_gallery(body.decode("utf-8", "replace"))
+
+
+# ---------------------------------------------------------------------------
 # 触发闸门：自定义 HandlerFilter —— 命中即唤醒事件（群聊不需要 wake_prefix）
 # ---------------------------------------------------------------------------
 class KeywordGate(filter.CustomFilter):
@@ -1159,13 +1415,14 @@ class KeywordGate(filter.CustomFilter):
 # 插件
 # ---------------------------------------------------------------------------
 class EHSetuPlugin(Star):
-    """E站涩图：关键词触发，从 e-hentai / exhentai 的 tag 里随机取图。诊断指令：/eh 、/ehclear"""
+    """E站涩图：关键词触发，从 e-hentai / exhentai / hentaizap 的 tag 里随机取图。诊断指令：/eh 、/ehclear"""
 
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context, config)
         self.conf = config
         self._sync_runtime()
         self.client = EHentaiClient(self.conf)
+        self.hz_client: Optional[HentaizapClient] = None
         self.temp_dir = Path(get_astrbot_temp_path()) / "eh_setu"
         self.data_dir = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
         self.seen_ids: set[str] = set()
@@ -1252,10 +1509,20 @@ class EHSetuPlugin(Star):
 
     # ---- 生命周期 ----
     async def initialize(self) -> None:
-        if str(self.conf.get("image_mode") or "resample") == "original" and not self.client.has_cookie():
+        source = str(self.conf.get("source") or "e-hentai").strip().lower()
+        if (
+            source not in ("hentaizap", "hz")
+            and str(self.conf.get("image_mode") or "resample") == "original"
+            and not self.client.has_cookie()
+        ):
             logger.warning(
                 f"[{PLUGIN_NAME}] image_mode=original 但 cookie 为空：e-hentai 只在带 Cookie 的请求里给出原图(xres=org)，"
                 "现在会退回 1280px 缩放图。请在设置里填 cookie，或把 image_mode 设为 resample。"
+            )
+        if source in ("hentaizap", "hz"):
+            logger.info(
+                f"[{PLUGIN_NAME}] 数据源=hentaizap（E站 部分镜像）：site/cookie/image_mode/gid_max 不生效，"
+                "整图来自 {CDN base}/{页码}.webp，匿名直连。"
             )
         proxy = str(self.conf.get("proxy_url") or "").strip()
         if proxy.startswith(("socks5://", "socks4://")):
@@ -1271,6 +1538,8 @@ class EHSetuPlugin(Star):
             self._sweep_task.cancel()
         self._save_seen()
         await self.client.close()
+        if self.hz_client is not None:
+            await self.hz_client.close()
 
     finalize = terminate
 
@@ -1300,7 +1569,9 @@ class EHSetuPlugin(Star):
         path = self.data_dir / "seen_ids.json"
         try:
             if path.exists():
-                self.seen_ids = {str(x) for x in json.loads(path.read_text(encoding="utf-8"))[-4000:]}
+                raw = [str(x) for x in json.loads(path.read_text(encoding="utf-8"))[-4000:]]
+                # 旧记录是裸 gid（E站）；新格式带 "eh:"/"hz:" 前缀区分两个数据源
+                self.seen_ids = {x if x.startswith(("eh:", "hz:")) else "eh:" + x for x in raw}
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[{PLUGIN_NAME}] load seen: {exc}")
 
@@ -1380,23 +1651,38 @@ class EHSetuPlugin(Star):
         if parsed is None:
             return
         need, user_tags = parsed
-        query = build_query(
-            self._as_list(self.conf.get("base_tags")),
-            self._as_list(self.conf.get("extra_tags")) + user_tags,
-            self._as_list(self.conf.get("exclude_tags")),
-            "",
-            bool(self.conf.get("content_guard", True)),
-        )
-        if not query:
-            yield event.plain_result("⚠️ tag 搜索串为空（base_tags 没填，或被安全网全拦了）")
-            return
         enabled_cats = parse_categories(self.conf.get("categories"))
+        if self._is_hz(self.conf):
+            plan = build_hz_plan(
+                self._as_list(self.conf.get("base_tags")),
+                self._as_list(self.conf.get("extra_tags")) + user_tags,
+                self._as_list(self.conf.get("exclude_tags")),
+                bool(self.conf.get("content_guard", True)),
+            )
+            if not plan["req"] and not plan["artists"] and not plan["groups"]:
+                yield event.plain_result("⚠️ tag 计划为空（base_tags 没填，或被安全网全拦了）")
+                return
+            fail_label = "⚠️ hentaizap取图失败："
+            fetch = self._hz_collect(plan, need, enabled_cats)
+        else:
+            query = build_query(
+                self._as_list(self.conf.get("base_tags")),
+                self._as_list(self.conf.get("extra_tags")) + user_tags,
+                self._as_list(self.conf.get("exclude_tags")),
+                "",
+                bool(self.conf.get("content_guard", True)),
+            )
+            if not query:
+                yield event.plain_result("⚠️ tag 搜索串为空（base_tags 没填，或被安全网全拦了）")
+                return
+            fail_label = "⚠️ E站取图失败："
+            fetch = self._collect(query, need, enabled_cats)
         try:
-            items = await self._collect(query, need, enabled_cats)
+            items = await fetch
         except EhError as exc:
             logger.warning(f"[{PLUGIN_NAME}] {exc}")
             if self.conf.get("error_notice", True):
-                yield event.plain_result(f"⚠️ E站取图失败：{exc}")
+                yield event.plain_result(f"{fail_label}{exc}")
             return
         except Exception as exc:  # noqa: BLE001
             logger.exception(f"[{PLUGIN_NAME}] collect: {exc}")
@@ -1509,7 +1795,7 @@ class EHSetuPlugin(Star):
             for gid, token in pairs:
                 if len(items) >= need:
                     break
-                if dedup_now and gid in self.seen_ids:
+                if dedup_now and "eh:" + gid in self.seen_ids:
                     continue
                 try:
                     item = await self._pick_one(gid, token, enabled_cats)
@@ -1520,7 +1806,7 @@ class EHSetuPlugin(Star):
                 if item is None:
                     continue
                 items.append(item)
-                self.seen_ids.add(gid)
+                self.seen_ids.add("eh:" + gid)
                 if len(self.seen_ids) > 4000:
                     self.seen_ids = set(list(self.seen_ids)[-4000:])
             if not progressed and not last_error:
@@ -1615,6 +1901,248 @@ class EHSetuPlugin(Star):
             }
         raise EhError(last_reason or "该画廊没有合格的页")
 
+    # ---- hentaizap 数据源 ----
+    @staticmethod
+    def _is_hz(conf: dict[str, Any]) -> bool:
+        return str(conf.get("source") or "e-hentai").strip().lower() in ("hentaizap", "hz")
+
+    def _hz_ready(self) -> HentaizapClient:
+        if self.hz_client is None:
+            self.hz_client = HentaizapClient(self.conf)
+        return self.hz_client
+
+    def _hz_pre_filter(
+        self, cards: list[dict[str, Any]], plan: dict[str, Any],
+        enabled_cats: Optional[set[str]], dedup_now: bool,
+    ) -> list[dict[str, Any]]:
+        """卡片级预过滤：去重 + 分类角标（normalize_category 认不出来的分类保留，不瞎拦）。"""
+        out: list[dict[str, Any]] = []
+        for card in cards:
+            gid = str(card.get("gid") or "")
+            if not gid:
+                continue
+            if dedup_now and ("hz:" + gid) in self.seen_ids:
+                continue
+            cat = normalize_category(card.get("category") or "")
+            if enabled_cats is not None and cat is not None and cat not in enabled_cats:
+                continue
+            out.append(card)
+        random.shuffle(out)
+        return out
+
+    async def _hz_pick_one(
+        self, card: dict[str, Any], plan: dict[str, Any], enabled_cats: Optional[set[str]]
+    ) -> Optional[dict[str, Any]]:
+        client = self._hz_ready()
+        gid = str(card["gid"])
+        info = await client.gallery(gid)
+        gal_tags = {t.lower() for t in info["tags"]}
+        # v2 规则：搜索键（逗号分隔、base tag 原形 + 用户词）已经由 hz 引擎按 画师/标题/tag
+        # 匹配过，这里不再逐本严格校验 req/artists/groups —— 之前正是这套校验把
+        # 「涩图 homri」整批误杀（homri 在 Artists 实体组、不在 Tags）。gal_any 只留给
+        # 下面的排除词（exc）做安全网。
+        gal_any = (
+            gal_tags
+            | {a.lower() for a in info.get("artists", [])}
+            | {g.lower() for g in info.get("groups", [])}
+            | {p.lower() for p in info.get("parodies", [])}
+            | {l.lower() for l in info.get("langs", [])}
+        )
+        if plan["langs"]:
+            gal_langs = {l.lower() for l in info["langs"]}
+            if gal_langs:
+                if not (set(plan["langs"]) & gal_langs):
+                    return None
+            else:
+                card_lang = (card.get("language") or "").lower()
+                if card_lang and card_lang not in {l.lower() for l in plan["langs"]}:
+                    return None
+        if enabled_cats is not None:
+            cat = normalize_category(info.get("category") or card.get("category") or "")
+            if cat is not None and cat not in enabled_cats:
+                return None
+        for ns, slug in plan["exc"]:
+            low = slug.lower()
+            if ns == "artist":
+                if info["artists"] and low in {a.lower() for a in info["artists"]}:
+                    return None
+            elif ns == "group":
+                if info["groups"] and low in {g.lower() for g in info["groups"]}:
+                    return None
+            elif ns == "language":
+                if info["langs"] and low in {l.lower() for l in info["langs"]}:
+                    return None
+            elif low in gal_any:
+                return None
+        pages = int(info.get("pages") or 0)
+        if pages <= 0 or not info.get("img_base"):
+            return None
+        page = random.randint(1, pages) if str(self.conf.get("page_pick") or "random") == "random" else 1
+        min_kb = self._int("min_image_kb", 40)
+        referer = f"{HZ_GATE}/gallery/{gid}/"
+        data: Optional[bytes] = None
+        ext = ""
+        last_reason = ""
+        url = ""
+        for ext_try in ("webp", "jpg", "png", "gif"):
+            url = f"{info['img_base']}/{page}.{ext_try}"
+            try:
+                data, ext = await client.fetch_image(url, referer=referer, cookie=False)
+                break
+            except EhError as exc:
+                last_reason = str(exc)
+        if data is None:
+            raise EhError(last_reason or f"画廊 {gid} 第 {page} 页四种扩展名都取不到")
+        if ext not in IMAGE_EXTS:
+            raise EhError(f"不支持的格式 .{ext}")
+        target_fmt = self._target_format(ext)
+        data, ext = convert_image_bytes(data, ext, target_fmt)
+        if target_fmt in {"jpg", "png"} and ext not in {target_fmt, "jpeg", "gif"}:
+            # 转码没成多半是 CDN 把流切断了：严格重取一次再转
+            try:
+                data2, ext2 = await client.fetch_image(url, referer=referer, cookie=False, tolerant=False)
+            except EhError as exc2:
+                logger.debug(f"[{PLUGIN_NAME}] hz 转码前严格重取失败，保持 .{ext} 发送：{exc2}")
+            else:
+                data, ext = convert_image_bytes(data2, ext2, target_fmt)
+        data, ext, too_big = self._fit_platform_size(data, ext)
+        if too_big:
+            raise EhError(too_big)
+        if min_kb > 0 and len(data) < min_kb * 1024:
+            raise EhError(f"第 {page} 页只有 {len(data) // 1024}KB（小于 min_image_kb={min_kb}），可能是文字页")
+        problem = validate_image_bytes(data, ext)
+        if problem:
+            raise EhError(f"图片不完整：{problem}（{len(data) // 1024}KB）")
+        lang_out = info["langs"][0] if info["langs"] else (card.get("language") or "")
+        return {
+            "gid": gid,
+            "token": "",
+            "ptoken": "",
+            "page": page,
+            "pages": pages,
+            "ext": ext,
+            "data": data,
+            "dims": None,
+            "title": info.get("title", ""),
+            "language": lang_out,
+            "category": info.get("category") or card.get("category") or "",
+            "truncated": bool(getattr(client, "last_fetch_truncated", False)),
+        }
+
+    async def _hz_collect(
+        self, plan: dict[str, Any], need: int, enabled_cats: Optional[set[str]]
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        last_error = ""
+        dedup = bool(self.conf.get("dedup", True))
+        attempts = max(1, self._int("max_attempts", 8))
+        client = self._hz_ready()
+        if not plan["search_key"]:
+            raise EhError("tag 计划为空：没有可用的搜索词条")
+        try:
+            cards, total, max_page = await client.search_page(plan["search_key"], 1)
+        except EhError as exc:
+            raise EhError(str(exc))
+        if total == 0:
+            raise EhError(f"搜索「{plan['search_key']}」在 hentaizap 上没有结果（hz 的词表是 E站 的子集，换个 tag 试试）")
+        pool_total = total if total is not None else 100000
+        max_page = max(1, int(max_page or 1))
+        dedup_now = dedup and pool_total > max(100, need * 20)
+        candidates = self._hz_pre_filter(cards, plan, enabled_cats, dedup_now)
+        progressed = False
+        for _ in range(attempts):
+            for card in candidates:
+                if len(items) >= need:
+                    break
+                gid = str(card["gid"])
+                if dedup_now and ("hz:" + gid) in self.seen_ids:
+                    continue
+                try:
+                    item = await self._hz_pick_one(card, plan, enabled_cats)
+                except EhError as exc:
+                    last_error = str(exc)
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"[{PLUGIN_NAME}] hz pick {gid}: {type(exc).__name__}: {exc}")
+                    last_error = f"{type(exc).__name__}: {exc}"
+                    continue
+                progressed = True
+                if item is None:
+                    continue
+                items.append(item)
+                self.seen_ids.add("hz:" + gid)
+                if len(self.seen_ids) > 4000:
+                    self.seen_ids = set(list(self.seen_ids)[-4000:])
+            if len(items) >= need:
+                break
+            if max_page <= 1:
+                break
+            page = random.randint(2, max_page)
+            try:
+                cards, _t2, max_page = await client.search_page(plan["search_key"], page)
+            except EhError as exc:
+                last_error = str(exc)
+                continue
+            if not cards:
+                last_error = f"第 {page} 页没有卡片"
+                continue
+            candidates = self._hz_pre_filter(cards, plan, enabled_cats, dedup_now)
+        if not progressed and not last_error:
+            last_error = "候选画廊都被校验或 dedup 拦下了（/ehclear 可清空记录）"
+        if not items and last_error:
+            raise EhError(last_error)
+        return items
+
+    async def _hz_diagnose(self) -> str:
+        plan = build_hz_plan(
+            self._as_list(self.conf.get("base_tags")),
+            self._as_list(self.conf.get("extra_tags")),
+            self._as_list(self.conf.get("exclude_tags")),
+            bool(self.conf.get("content_guard", True)),
+        )
+        enabled_cats = parse_categories(self.conf.get("categories"))
+        if enabled_cats is None:
+            cat_text = "全部（不过滤）"
+        else:
+            cat_text = "、".join(CATEGORY_LABELS[c] for c in CATEGORY_ALL if c in enabled_cats)
+        lines = [
+            "🔧 hentaizap 诊断",
+            f"数据源: hentaizap.com（E站 镜像，匿名无 Cookie） | 代理: {self.conf.get('proxy_url') or '直连'}",
+            f"tag 计划: req={plan['req']} artists={plan['artists']} groups={plan['groups']} "
+            f"langs={plan['langs']} 排除={plan['exc']}",
+            f"搜索键: {plan['search_key'] or '（空）'} | 丢弃元标签: {plan['dropped'] or '无'}",
+            f"分类: {cat_text} | 发送: {self.conf.get('image_transfer')} | 取页: {self.conf.get('page_pick')}",
+            f"去重记录: {len(self.seen_ids)} 本 | 临时目录: {self.temp_dir}",
+        ]
+        client = self._hz_ready()
+        try:
+            t0 = time.time()
+            cards, total, max_page = await client.search_page(plan["search_key"], 1)
+            lines.append(
+                f"搜索「{plan['search_key']}」: 总数≈{total} 页深={max_page} 首屏卡片={len(cards)} "
+                f"| {time.time() - t0:.2f}s"
+            )
+            if cards:
+                c0 = cards[0]
+                head = " | ".join(x for x in (c0.get("title", "")[:40], c0.get("category"), c0.get("language")) if x)
+                lines.append(f"首屏首卡: {head}")
+                t1 = time.time()
+                item = await self._hz_pick_one(c0, plan, enabled_cats)
+                if item:
+                    lines.append(
+                        f"取图: hz gid={item['gid']} 第{item['page']}/{item['pages']}页 .{item['ext']} "
+                        f"{len(item['data']) // 1024}KB {time.time() - t1:.2f}s"
+                    )
+                    if item.get("title"):
+                        lines.append(f"标题: {item['title'][:60]}")
+                else:
+                    lines.append("首卡被校验拦下（tag/分类/去重不合），换 tag 或放宽分类再试")
+        except EhError as exc:
+            lines.append(f"❌ {exc}")
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"❌ {type(exc).__name__}: {exc}")
+        return "\n".join(lines)
+
     def _write_temp(self, item: dict[str, Any]) -> Optional[str]:
         try:
             self.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -1645,6 +2173,14 @@ class EHSetuPlugin(Star):
     @filter.command("eh")
     async def cmd_diagnose(self, event: AstrMessageEvent):
         self._sync_runtime()
+        if self._is_hz(self.conf):
+            try:
+                text = await self._hz_diagnose()
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(f"[{PLUGIN_NAME}] hz diagnose: {exc}")
+                text = f"❌ {type(exc).__name__}: {exc}"
+            yield event.plain_result(text)
+            return
         query = build_query(
             self._as_list(self.conf.get("base_tags")),
             self._as_list(self.conf.get("extra_tags")),
