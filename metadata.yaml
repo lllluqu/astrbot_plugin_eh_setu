@@ -1,11 +1,15 @@
 name: astrbot_plugin_eh_setu
 display_name: 涩图 · e-hentai males only
-version: 1.8.0
+version: 2.0.0
 author: lllluqu
 desc: >-
   消息中包含【色图】【涩图】【涩涩】等关键词时，从 e-hentai 的 tag m:"males only$" 下随机抽取画廊页图片，
   发送到群聊或私聊。支持一次请求多张、透传额外 tag，支持 http / socks5 代理；
   默认匿名取 1280px 缩放图（无需 Cookie），配置 Cookie 后可取原图，可切换表站 e-hentai / 里站 exhentai。
+  可切换数据源为 hentaizap.com（E站 镜像索引站）：匿名无需 Cookie、无 Cloudflare 防护，整图直链按页码取图；
+  hentaizap 搜索规则：base tag 原形 + 用户词用逗号拼成搜索键（如 `涩图 mazjojo` → m:"males only$",mazjojo；
+  `涩图 big muscle homri` → m:"males only$",big,muscle,homri），hz 引擎按 画师/标题/tag 宽松匹配；
+  artist:/group: 前缀去掉后并入搜索词，language: 走语言过滤，rating:/posted:/filesize: 等元标签丢弃（source=hentaizap）。
   支持 10 个分类（Doujinshi/Manga/Artist CG/Game CG/Image Set/Cosplay/Asian Porn/Non-H/Western/Misc）逐项开关。
   E站 的页图多为 webp，可用 image_format=jpg 强制转成 JPEG 以提高 QQ 兼容性（转换失败自动退回原格式）。
   临时图片默认用随机相机名（IMG_20261202_093726_e4ef.jpg）落盘再发送，不再把画廊编号写进文件名。
@@ -19,6 +23,6 @@ desc: >-
   4 位以上的纯数字当 tag（实测 `m:"males only$" 2020` = 150 本），1-3 位纯数字才当张数。tag 命中总数很小（≤100 或 ≤张数×20）时自动放开去重，
   避免「问几次就全部已发过、再也取不到图」。
   图片全部由插件自行下载，走插件配置的代理；aiocqhttp 下 AstrBot 会统一转成 base64 交给协议端，不要求 NapCat 能翻墙。
-short_desc: 关键词触发，从 e-hentai males only 随机发图（代理 / Cookie 原图 / 10 分类开关 / 多 tag+数量 / webp→jpg / 合并转发卡片 / 半截图防护）
+short_desc: 关键词触发，从 e-hentai / hentaizap males only 随机发图（代理 / Cookie 原图 / 10 分类开关 / 多 tag+数量 / webp→jpg / 合并转发卡片 / 半截图防护）
 repo: "https://github.com/lllluqu/astrbot_plugin_eh_setu"
 astrbot_version: ">=4.16.0"
